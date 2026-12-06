@@ -156,6 +156,15 @@ def _get(base: str, path: str) -> tuple[int, dict]:
         return exc.code, json.loads(exc.read() or b"{}")
 
 
+def _get_raw(base: str, path: str) -> tuple[int, str, str]:
+    """返回 (状态码, content-type, 原文)。静态资源不是 JSON，不能走 _get。"""
+    try:
+        with urllib.request.urlopen(base + path, timeout=10) as resp:
+            return resp.status, resp.headers.get("content-type", ""), resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("content-type", ""), exc.read().decode("utf-8", "replace")
+
+
 def _post(base: str, path: str, body: dict | None, operator: str = "alice") -> tuple[int, dict]:
     data = json.dumps(body).encode() if body is not None else b""
     req = urllib.request.Request(
@@ -175,6 +184,37 @@ def _post(base: str, path: str, body: dict | None, operator: str = "alice") -> t
 def test_health_still_works(api) -> None:
     status, body = _get(api["base"], "/health")
     assert status == 200 and body == {"status": "ok"}
+
+
+# ------------------------------------------------------------------ 前端托管
+def test_index_page_served(api) -> None:
+    """GET / 返回 SPA 外壳（M5）；缺前端文件时应 404 而不是 500。"""
+    status, ctype, body = _get_raw(api["base"], "/")
+    assert status == 200
+    assert ctype.startswith("text/html")
+    assert 'id="main"' in body
+    assert "/static/app.js" in body
+
+
+def test_static_assets_served(api) -> None:
+    """自研 JS/CSS 与 vendored ECharts 都能从同源路径取到。"""
+    status, ctype, body = _get_raw(api["base"], "/static/app.js")
+    assert status == 200 and "javascript" in ctype
+    assert "renderAlerts" in body
+
+    status, ctype, _ = _get_raw(api["base"], "/static/styles.css")
+    assert status == 200 and "text/css" in ctype
+
+    status, ctype, _ = _get_raw(api["base"], "/vendor/echarts.min.js")
+    assert status == 200 and "javascript" in ctype
+
+
+def test_missing_static_path_is_404_not_500(api) -> None:
+    """/static 下不存在的文件必须 404：API 的扫描路径不能被静态挂载吞掉成 500。"""
+    status, _, _ = _get_raw(api["base"], "/static/no-such-file.js")
+    assert status == 404
+    status, _, body = _get_raw(api["base"], "/api/no-such-endpoint")
+    assert status == 404 and "detail" in body
 
 
 def test_alerts_basic_shape_and_paging(api) -> None:

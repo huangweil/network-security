@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="基于 Suricata 的流量威胁检测系统：告警列表、研判详情、态势总览与规则管理" />
+  <title>流量威胁检测 · 安全运营控制台</title>
+  <!-- 所有资源都用绝对路径：页面可能从 /#/alerts 这类 hash 地址直接打开 -->
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23070B10'/%3E%3Cpath d='M16 6l8 3v7c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V9l8-3z' fill='none' stroke='%2322D3EE' stroke-width='2'/%3E%3C/svg%3E" />
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主内容</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div class="brand-text">
+        <h1>流量威胁检测</h1>
+        <p>Suricata IDS · 告警研判控制台</p>
+      </div>
+    </div>
+    <nav class="nav" id="nav" aria-label="主导航"></nav>
+    <div class="health" id="health-pill" data-state="unknown" title="后端 /health 探活">
+      <span class="health-dot" aria-hidden="true"></span>
+      <span id="health-text">检查中…</span>
+    </div>
+  </header>
+
+  <main class="app" id="main" aria-live="polite">
+    <div class="view-loading">正在加载…</div>
+  </main>
+
+  <footer class="statusbar">
+    <span class="status-item">路由 <code id="status-route">#/alerts</code></span>
+    <span class="status-item">数据源 <code>API /api</code></span>
+    <span class="status-item" id="status-meta">就绪</span>
+    <span class="status-item status-time" id="status-time">—</span>
+  </footer>
+
+  <div class="toast-root" id="toast-root" aria-live="polite" aria-atomic="false"></div>
+
+  <noscript>
+    <div class="noscript">本界面需要启用 JavaScript 才能读取告警数据。</div>
+  </noscript>
+
+  <!-- ECharts 本地 vendored：不依赖 CDN，断网也能渲染趋势图。内部用 Canvas，不写 DOM 文本 -->
+  <script src="/vendor/echarts.min.js"></script>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

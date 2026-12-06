@@ -36,3 +36,22 @@ def rules_path() -> str:
 def rules_state_path() -> str:
     """规则启停的审计状态 JSON（只记 operator/updated_at，enabled 以规则文件为准）。"""
     return _env("RULES_STATE_PATH", str(REPO_ROOT / "rules" / ".rule_state.json"))
+
+
+def frontend_dir() -> str:
+    """前端源码目录（index.html / app.js / views / lib）。
+
+    容器内是 /app/frontend/src（compose 只读挂载 ./frontend），
+    宿主机默认仓库 frontend/src，方便不启动容器时直接 uvicorn 调试。
+    """
+    return _env("FRONTEND_DIR", str(REPO_ROOT / "frontend" / "src"))
+
+
+def frontend_vendor_dir() -> str:
+    """第三方前端库目录（目前只有 vendored 的 echarts.min.js）。
+
+    为什么和 src 分开：ECharts 压缩包内部会用到 innerHTML，若混在 src 里，
+    "grep -rn innerHTML frontend/src 必须为 0" 这条验收就会被第三方代码污染。
+    独立目录 + 独立静态挂载点，约束才可解释。
+    """
+    return _env("FRONTEND_VENDOR_DIR", str(REPO_ROOT / "frontend" / "vendor"))

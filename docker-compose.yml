@@ -73,6 +73,9 @@ services:
       # 规则管理（F4）：路径必须与引擎看到的同一份目录，否则"改了不生效"
       RULES_PATH: "${RULES_PATH:-/etc/suricata/rules/local.rules}"
       RULES_STATE_PATH: "${RULES_STATE_PATH:-/etc/suricata/rules/.rule_state.json}"
+      # 前端（M5）：源码与 vendored 库分开挂载，见 settings.frontend_dir 的注释
+      FRONTEND_DIR: "${FRONTEND_DIR:-/app/frontend/src}"
+      FRONTEND_VENDOR_DIR: "${FRONTEND_VENDOR_DIR:-/app/frontend/vendor}"
     volumes:
       # 只读消费 eve.json：采集器不该改引擎的输出文件
       - ./out:/var/log/suricata:ro
@@ -81,6 +84,8 @@ services:
       # 规则目录读写：启停规则要改文件（这就是"改完下次回放生效"的物理通道）。
       # Suricata 侧仍按 :ro 挂载同一目录——只读是给引擎的约束，不影响它读到后端写入的内容。
       - ./rules:/etc/suricata/rules
+      # 前端只读挂载：改了文件刷新浏览器即可生效，不需要重建镜像（零构建的好处之一）
+      - ./frontend:/app/frontend:ro
     # 引擎没起来时后端也能起（只是暂时没数据），所以用 service_started 而非 healthy
     depends_on:
       suricata:

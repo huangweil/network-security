@@ -1,0 +1,80 @@
+# 为什么用 compose 编排：本系统是三段链路（Suricata 引擎 → 采集/后端 → 界面），
+# 且引擎需要 NET_ADMIN/NET_RAW 权限，容器化比污染宿主机环境更可控、更容易复现。
+# 所有可变项都走 .env（有默认值兜底，缺失也不会启动失败），见 .env.example。
+services:
+  # ---------------------------------------------------------------- 检测引擎
+  suricata:
+    image: "${SURICATA_IMAGE:-jasonish/suricata}:${SURICATA_TAG:-7.0}"
+    container_name: td-suricata
+    # 为什么加这三个 capability：
+    #   NET_RAW   —— AF_PACKET 抓包必需
+    #   NET_ADMIN —— 设置网卡混杂模式 / 抓包队列
+    #   SYS_NICE  —— 实时调度与绑核（在线抓包模式下缺它会报权限错）
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    volumes:
+      # 规则只读：引擎不该改规则文件，规则变更只从仓库走
+      - ./rules:/etc/suricata/rules:ro
+      # 配置只读：配置以仓库里的 suricata.yaml 为唯一来源
+      - ./suricata.yaml:/etc/suricata/suricata.yaml:ro
+      # pcap 只读：回放时不希望引擎写脏样本
+      - ./data:/data:ro
+      # 输出目录可写：eve.json / fast.log / stats.log 落这里，后端也从这里读
+      - ./out:/var/log/suricata
+    # 在线 IDS 模式常驻（M1 起也会用 make replay 走 -r 单次回放）
+    command:
+      - "-i"
+      - "${CAPTURE_IFACE:-eth0}"
+      - "-c"
+      - "/etc/suricata/suricata.yaml"
+      - "-l"
+      - "/var/log/suricata"
+    restart: unless-stopped
+    healthcheck:
+      # 只判断进程活着；抓包是否有效由 make replay 的行为层验证，不在这里假装
+      test: ["CMD-SHELL", "pgrep -f suricata >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ------------------------------------------------------- 采集器 + FastAPI
+  backend:
+    build:
+      context: ./backend
+    container_name: td-backend
+    # 只暴露后端端口；Suricata 不映射到宿主机，减少攻击面
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    environment:
+      EVE_PATH: "${EVE_PATH:-/var/log/suricata/eve.json}"
+      DB_PATH: "${DB_PATH:-/data/td.db}"
+      DEDUP_WINDOW_SEC: "${DEDUP_WINDOW_SEC:-60}"
+      POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-1}"
+      TZ: "${TZ:-UTC}"
+    volumes:
+      # 只读消费 eve.json：采集器不该改引擎的输出文件
+      - ./out:/var/log/suricata:ro
+      # SQLite 落命名卷：容器重建后数据不丢，也不污染工作区
+      - db-data:/data
+    # 引擎没起来时后端也能起（只是暂时没数据），所以用 service_started 而非 healthy
+    depends_on:
+      suricata:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      # slim 镜像里没有 curl，用标准库自检，和 make health 校验的是同一个接口
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  db-data:

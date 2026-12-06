@@ -25,7 +25,7 @@ from pathlib import Path
 import pytest
 import uvicorn
 
-from app import db, parser
+from app import db, parser, rules
 from conftest import make_alert, make_flow, make_line
 
 RULES_SRC = Path(__file__).resolve().parents[2] / "rules" / "local.rules"
@@ -351,11 +351,37 @@ def test_stats_param_validation(api) -> None:
 def test_rules_list(api) -> None:
     status, body = _get(api["base"], "/api/rules")
     assert status == 200
-    assert body["rule_count"] == 1 and body["enabled_count"] == 1
+    # M6 起规则集扩到 6 条；这里不写死条数（以后加规则不该让用例无脑变红），
+    # 但必须覆盖 5 类场景的 6 个 sid，且"启用数 = 总数"（默认全启用）。
+    assert body["rule_count"] >= 5 and body["enabled_count"] == body["rule_count"]
     assert body["applied_via"] == "next_replay"
+    sids = [item["sid"] for item in body["items"]]
+    for sid in (1000001, 1000002, 1000003, 1000004, 1000005, 1000006):
+        assert sid in sids
     rule = body["items"][0]
     assert rule["sid"] == 1000001 and rule["enabled"] is True
     assert rule["msg"] == "LOCAL SYN port scan detected"
+
+
+def test_parse_rules_pcre_parens_do_not_swallow_next_rule() -> None:
+    """回归：pcre 的 `(?:...)` 不能被括号配平逻辑当成规则块结束符。
+
+    M6 的 SQLi 规则含 `pcre:"/(?:union|select)/i"`，修复前解析器把后面
+    1000004–1000006 整段吞进 1000003 的 raw_text，`/api/rules` 只剩 3 条。
+    """
+    text = (
+        "alert http any any -> any 80 ( \\\n"
+        '    msg:"pcre rule"; \\\n'
+        '    pcre:"/(?:union|select)/i"; \\\n'
+        "    sid:1000003; rev:1; \\\n"
+        ")\n"
+        "\n"
+        'alert tcp any any -> any 22 (msg:"next rule"; sid:1000004; rev:1;)\n'
+    )
+    parsed = rules._parse_rules_text(text)
+    assert [r.sid for r in parsed] == [1000003, 1000004]
+    assert parsed[1].raw_text.startswith("alert tcp")
+    assert parsed[1].msg == "next rule"
 
 
 def test_toggle_roundtrip_updates_file_and_audit(api) -> None:

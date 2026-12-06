@@ -102,11 +102,37 @@ def _block_complete(block_text: str) -> bool:
     """规则块是否结束：括号配平且右括号已出现。
 
     为什么不用"行尾是否是 )"判断：单行规则整行以 `)` 结尾，多行规则的
-    续行以 `\\` 结尾，最后一行才是 `)`；括号配平能同时覆盖两种写法，
-    也不会被 msg 里的括号（例如 msg:"scan (SYN)"）误判——Suricata 的 msg
-    里出现括号时会写在引号内，但仍可能配平失败，因此配平为 0 才算结束。
+    续行以 `\\` 结尾，最后一行才是 `)`；括号配平能同时覆盖两种写法。
+
+    为什么不能直接对全文 count("(")==count(")")（踩过的坑）：
+    `msg` / `pcre` / `content` 的双引号里允许出现括号，例如 SQLi 规则里的
+    `pcre:"/(?:union|select)/i"`。把引号内的括号也计入会让 1000003 的块
+    "永远配不平"，解析结果把后面的 1000004–1000006 整段吞进 raw_text，
+    规则总数变少、启停时还会误伤后面几条规则。这里做最小词法扫描：
+    双引号内（含 `\\"` 转义）的括号不计入配平。
     """
-    return block_text.count("(") == block_text.count(")") and ")" in block_text
+    depth = 0
+    in_quote = False
+    escaped = False
+    seen_close = False
+    for char in block_text:
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == '"':
+            in_quote = not in_quote
+            continue
+        if in_quote:
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            seen_close = True
+    return depth == 0 and seen_close
 
 
 def _parse_rules_text(text: str) -> list[Rule]:

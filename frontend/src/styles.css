@@ -529,6 +529,18 @@ table.data tbody tr.row-muted .sig {
   font-family: var(--mono);
 }
 
+/* 行内 payload 摘录：信息密度优先，单行省略，完整内容在详情页看 */
+.sig .payload {
+  max-width: 460px;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: 11px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0.85;
+}
+
 .badge {
   display: inline-flex;
   align-items: center;

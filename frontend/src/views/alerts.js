@@ -436,6 +436,15 @@ export function renderAlerts({ query }) {
             el("div", { class: "sig" }, [
               el("span", { class: "name", text: displayValue(item.signature) }),
               el("span", { class: "sid", text: `sid ${displayValue(item.signature_id, "-")}` }),
+              // payload 摘录只作行内线索：同样经 text() 进入 DOM，恶意标记只会显示成字符。
+              // 上限由后端截断到 120 字符，这里再加 CSS 单行省略，避免撑破表格。
+              item.payload_excerpt
+                ? el("span", {
+                    class: "payload",
+                    text: item.payload_excerpt,
+                    attrs: { title: item.payload_excerpt },
+                  })
+                : null,
             ]),
           ]),
           el("td", {}, [el("span", { class: `badge badge-${meta.level}`, text: meta.label })]),

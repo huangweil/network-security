@@ -13,6 +13,8 @@ import os
 
 from fastapi import FastAPI
 
+from app.api import router as api_router
+
 # 日志格式固定为「时间 + 级别 + 模块 + 消息」，便于 docker compose logs 里 grep
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -21,6 +23,9 @@ logging.basicConfig(
 logger = logging.getLogger("td.backend")
 
 app = FastAPI(title="流量威胁检测系统", version="0.1.0")
+
+# 查询接口统一挂在 /api 下：/health 是探活，不该混在业务接口前缀里
+app.include_router(api_router)
 
 
 @app.get("/health")

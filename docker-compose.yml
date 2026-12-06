@@ -70,11 +70,17 @@ services:
       DEDUP_WINDOW_SEC: "${DEDUP_WINDOW_SEC:-60}"
       POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-1}"
       TZ: "${TZ:-UTC}"
+      # 规则管理（F4）：路径必须与引擎看到的同一份目录，否则"改了不生效"
+      RULES_PATH: "${RULES_PATH:-/etc/suricata/rules/local.rules}"
+      RULES_STATE_PATH: "${RULES_STATE_PATH:-/etc/suricata/rules/.rule_state.json}"
     volumes:
       # 只读消费 eve.json：采集器不该改引擎的输出文件
       - ./out:/var/log/suricata:ro
       # SQLite 落命名卷：容器重建后数据不丢，也不污染工作区
       - db-data:/data
+      # 规则目录读写：启停规则要改文件（这就是"改完下次回放生效"的物理通道）。
+      # Suricata 侧仍按 :ro 挂载同一目录——只读是给引擎的约束，不影响它读到后端写入的内容。
+      - ./rules:/etc/suricata/rules
     # 引擎没起来时后端也能起（只是暂时没数据），所以用 service_started 而非 healthy
     depends_on:
       suricata:

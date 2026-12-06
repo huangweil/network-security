@@ -42,6 +42,10 @@ data/*.pcap
 dataset/
 *.pcap
 
+# 规则启停的审计状态与原子写入的临时文件（运行时产物，不入库）
+rules/.rule_state.json
+rules/.rules-*.tmp
+
 # 引擎输出与本地数据库（生成物，可重跑得到，不入库）
 out/*
 !out/.gitkeep

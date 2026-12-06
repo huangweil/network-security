@@ -58,6 +58,8 @@ services:
   backend:
     build:
       context: ./backend
+    # 固定镜像名：backend 与 collector 共用同一份构建产物，只差启动命令
+    image: td-backend:local
     container_name: td-backend
     # 只暴露后端端口；Suricata 不映射到宿主机，减少攻击面
     ports:
@@ -89,6 +91,34 @@ services:
       timeout: 5s
       retries: 5
       start_period: 15s
+
+  # ------------------------------------------------- eve.json 采集器（M2）
+  # 为什么单独一个容器：采集是长跑循环，生命周期与 API 不同（重启 API 不该中断采集）；
+  # 被 kill -9 后要能独立续传，独立进程的语义最干净，也便于 docker compose logs 单独排查。
+  # 复用 backend 镜像，只用 command 覆盖启动方式，避免再维护一份 Dockerfile。
+  collector:
+    build:
+      context: ./backend
+    image: td-backend:local
+    container_name: td-collector
+    command: ["python", "-m", "app.collector"]
+    environment:
+      EVE_PATH: "${EVE_PATH:-/var/log/suricata/eve.json}"
+      DB_PATH: "${DB_PATH:-/data/td.db}"
+      POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-1}"
+      COLLECTOR_BATCH_BYTES: "${COLLECTOR_BATCH_BYTES:-4194304}"
+      TZ: "${TZ:-UTC}"
+    volumes:
+      # 只读消费引擎输出；采集器绝不写 eve.json
+      - ./out:/var/log/suricata:ro
+      # 与 backend 共享命名卷；这里必须 rw：
+      # WAL 模式下读者也要写 -shm/-wal，用 :ro 挂载会让 API 直接读不到库。
+      # "backend 只读" 靠代码层保证（M4 只发 SELECT），不靠挂载参数。
+      - db-data:/data
+    depends_on:
+      suricata:
+        condition: service_started
+    restart: unless-stopped
 
 volumes:
   db-data:

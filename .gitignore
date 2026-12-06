@@ -47,6 +47,9 @@ out/*
 !out/.gitkeep
 *.db
 *.db-journal
+# WAL 模式的附属文件（采集器与 API 共享库时会产生）
+*.db-wal
+*.db-shm
 *.sqlite
 
 # 测试与构建缓存

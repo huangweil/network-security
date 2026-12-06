@@ -9,17 +9,20 @@
 PORT   ?= 8000
 FILE   ?=
 PYTHON ?= python
+SVC    ?= backend
 PCAP   := $(notdir $(FILE))
 
-.PHONY: help up down ps logs health replay validate clean
+.PHONY: help up down ps logs health replay collect test validate clean
 
 help:
-	@echo "make up                 启动 suricata + backend（后台运行）"
+	@echo "make up                 启动 suricata + backend + collector（后台运行）"
 	@echo "make down               停止并删除容器（保留 SQLite 卷）"
 	@echo "make ps                 查看服务状态"
-	@echo "make logs               跟踪后端日志（Ctrl+C 退出）"
+	@echo "make logs               跟踪日志（SVC=collector 可切服务，默认 backend）"
 	@echo "make health             冒烟测试 GET /health（PORT 可覆盖，默认 8000）"
 	@echo "make replay FILE=x.pcap 用引擎单次回放 data/ 下的 pcap，结果写 out/"
+	@echo "make collect            让采集器追平 eve.json 当前末尾后退出（离线补数据）"
+	@echo "make test               跑 backend 单元测试（pytest）"
 	@echo "make validate           回放全部 pcap 并比对 ground_truth（M9 实现）"
 	@echo "make clean              停服务并删除 SQLite 卷（数据会丢，慎用）"
 
@@ -34,10 +37,18 @@ ps:
 	docker compose ps
 
 logs:
-	docker compose logs -f backend
+	docker compose logs -f $(SVC)
 
 health:
 	curl -fsS http://localhost:$(PORT)/health
+
+# 采集器一次性追平：用 compose run 起一次性容器，不干扰常驻的 collector 服务
+collect:
+	docker compose run --rm collector python -m app.collector --once
+
+# 单元测试跑在宿主机 venv 里（pytest 不进生产镜像），依赖见 backend/requirements-dev.txt
+test:
+	$(PYTHON) -m pytest backend/tests -q
 
 # 回放是"引擎本体 + 现成 pcap"的最小闭环：
 # 用 compose run 起一次性容器，避免和常驻的在线抓包进程抢同一份 eve.json 写入。

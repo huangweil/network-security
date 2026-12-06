@@ -1,0 +1,170 @@
+"""SQLite 存储层：表结构、连接参数、批量幂等写入。
+
+为什么单独一层：采集器（写）和 M4 的 API（读）共用同一个库文件。
+PRAGMA 与表结构如果两边各写一份，迟早出现"采集器写得进、API 读不到"的错位，
+所以 schema 与连接参数只在这里定义，其它模块 import 使用。
+
+为什么只用标准库 sqlite3 不用 ORM：本项目单表写入、批量插入为主，
+ORM 只会把 SQL 变成不可见的东西，反而不利于审计参数化是否到位。
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from datetime import datetime, timezone
+from typing import Iterable, Sequence
+
+# 事件表：本轮只落 alert / flow（M2 范围），dns/http/tls 由 M3 补齐。
+# fingerprint 唯一索引是"重复写入不产生重复行"的最后一道闸：
+# offset 保证正常续传不重读，这道闸保证 kill -9 后重放同一批也不会翻倍。
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint  TEXT    NOT NULL UNIQUE,  -- sha1(原始行字节)，幂等键
+    timestamp    TEXT    NOT NULL,         -- Suricata 原样 ISO8601（保留时区写法）
+    ts_epoch     REAL,                     -- 时间窗过滤用；解析失败为 NULL，但行不丢
+    event_type   TEXT    NOT NULL,
+    flow_id      INTEGER,
+    src_ip       TEXT,
+    src_port     INTEGER,
+    dest_ip      TEXT,
+    dest_port    INTEGER,
+    proto        TEXT,
+    app_proto    TEXT,
+    signature_id INTEGER,
+    signature    TEXT,
+    severity     INTEGER,
+    payload      TEXT,                     -- 明文摘要；无 payload 的事件为 NULL
+    raw_json     TEXT    NOT NULL          -- 原始行，便于详情页展示与回溯
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_ts         ON events (ts_epoch);
+CREATE INDEX IF NOT EXISTS idx_events_type_ts    ON events (event_type, ts_epoch);
+CREATE INDEX IF NOT EXISTS idx_events_sig        ON events (signature_id);
+
+-- 读取位置：与事件写入放在同一事务里提交。
+-- 这是"行已入库 <=> offset 已前进"的原子保证，单独一个 offset 文件做不到。
+CREATE TABLE IF NOT EXISTS collector_state (
+    shard      TEXT PRIMARY KEY,           -- 目前固定 'eve.json'
+    inode      INTEGER NOT NULL,
+    offset     INTEGER NOT NULL,
+    updated_at TEXT    NOT NULL
+);
+"""
+
+# 列顺序必须与 _row_values 一致，改这里要同步改 db.COLUMNS
+COLUMNS: tuple[str, ...] = (
+    "fingerprint",
+    "timestamp",
+    "ts_epoch",
+    "event_type",
+    "flow_id",
+    "src_ip",
+    "src_port",
+    "dest_ip",
+    "dest_port",
+    "proto",
+    "app_proto",
+    "signature_id",
+    "signature",
+    "severity",
+    "payload",
+    "raw_json",
+)
+
+INSERT_EVENT_SQL = (
+    f"INSERT OR IGNORE INTO events ({', '.join(COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in COLUMNS)})"
+)
+
+UPSERT_STATE_SQL = """
+INSERT INTO collector_state (shard, inode, offset, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(shard) DO UPDATE SET
+    inode      = excluded.inode,
+    offset     = excluded.offset,
+    updated_at = excluded.updated_at
+"""
+
+
+def connect(db_path: str, *, writable: bool = True) -> sqlite3.Connection:
+    """打开连接并设置 PRAGMA。
+
+    - isolation_level=None：关掉 sqlite3 模块的隐式事务，由调用方显式 BEGIN/COMMIT，
+      这样"事件写入 + offset 更新"能准确落在同一个事务里。
+    - journal_mode=WAL：读写不互斥，采集器写入时 API 仍能查询（跨容器同理）。
+    - synchronous=NORMAL：崩溃/被 kill 不会丢已提交事务，代价是极端断电可能丢最后一批；
+      本系统是本地评测环境，这个取舍换来的写入速度更有价值。
+    - busy_timeout=5000：跨容器偶发锁冲突时退避重试，而不是直接抛 database is locked。
+    """
+    if not writable:
+        # 只读方（未来的 API）不需要改 WAL 模式；用 URI 模式打开避免误写
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    else:
+        directory = os.path.dirname(os.path.abspath(db_path))
+        os.makedirs(directory, exist_ok=True)
+        conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+
+    conn.execute("PRAGMA busy_timeout=5000")
+    if writable:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    """建表建索引，幂等（IF NOT EXISTS），每次启动都可以安全调用。"""
+    conn.executescript(SCHEMA)
+
+
+def read_state(conn: sqlite3.Connection, shard: str) -> tuple[int, int]:
+    """返回 (inode, offset)。没有记录时返回 (0, 0)，表示从文件头开始读。"""
+    row = conn.execute(
+        "SELECT inode, offset FROM collector_state WHERE shard = ?", (shard,)
+    ).fetchone()
+    if row is None:
+        return 0, 0
+    return int(row[0]), int(row[1])
+
+
+def write_batch(
+    conn: sqlite3.Connection,
+    shard: str,
+    inode: int,
+    offset: int,
+    rows: Sequence[dict],
+) -> int:
+    """一个事务内写入一批事件并推进 offset，返回本次真正新增的行数。
+
+    为什么把 offset 放在这里而不是交给调用方再单独写：
+    一旦两步分开，kill -9 恰好落在中间就会出现"行入库了 offset 没动"（重启重复）
+    或"offset 动了行没入库"（丢行）。同事务提交把这两种错位都消灭掉。
+    """
+    inserted = 0
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if rows:
+            before = conn.total_changes
+            conn.executemany(
+                INSERT_EVENT_SQL,
+                [tuple(row.get(col) for col in COLUMNS) for row in rows],
+            )
+            inserted = conn.total_changes - before
+        conn.execute(
+            UPSERT_STATE_SQL,
+            (shard, inode, offset, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return inserted
+
+
+def count_events(conn: sqlite3.Connection, where: str = "", params: Iterable = ()) -> int:
+    """计数辅助（自验与 M4 的 /api/stats 都会用到）。where 只允许拼固定片段，不拼用户输入。"""
+    sql = "SELECT COUNT(*) FROM events"
+    if where:
+        sql = f"{sql} WHERE {where}"
+    return int(conn.execute(sql, tuple(params)).fetchone()[0])

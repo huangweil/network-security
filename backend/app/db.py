@@ -37,12 +37,20 @@ CREATE TABLE IF NOT EXISTS events (
     signature    TEXT,
     severity     INTEGER,
     payload      TEXT,                     -- 明文摘要；无 payload 的事件为 NULL
-    raw_json     TEXT    NOT NULL          -- 原始行，便于详情页展示与回溯
+    raw_json     TEXT    NOT NULL,         -- 原始行，便于详情页展示与回溯
+    -- 处置状态（M4/F4）：默认 'new'，本阶段只做查询过滤，状态流转留到 M10。
+    -- 为什么 NOT NULL DEFAULT：新增列后 INSERT 会显式列出该列，缺失值必须能安全回落，
+    -- 否则一次 NULL 就会让整批写入失败（见 write_batch 的 _COLUMN_DEFAULTS）。
+    status       TEXT    NOT NULL DEFAULT 'new',  -- new / confirmed / false_positive / ignored
+    updated_at   TEXT,                     -- 最近一次状态变更时间（UTC ISO8601），未处置为 NULL
+    operator     TEXT                      -- 操作人（X-Operator 头，缺省 anonymous）
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_ts         ON events (ts_epoch);
 CREATE INDEX IF NOT EXISTS idx_events_type_ts    ON events (event_type, ts_epoch);
 CREATE INDEX IF NOT EXISTS idx_events_sig        ON events (signature_id);
+-- 注意：status 相关索引不放这里。老库执行这段 SCHEMA 时 status 列还没被 migrate 补上，
+-- CREATE INDEX 会直接报 "no such column: status"，所以它放在 migrate() 的 ALTER 之后。
 
 -- 读取位置：与事件写入放在同一事务里提交。
 -- 这是"行已入库 <=> offset 已前进"的原子保证，单独一个 offset 文件做不到。
@@ -73,7 +81,16 @@ COLUMNS: tuple[str, ...] = (
     "severity",
     "payload",
     "raw_json",
+    # 处置状态三列固定放末尾：INSERT_EVENT_SQL 由 COLUMNS 顺序拼成，
+    # 老代码按位置取值不会因为中间插列而错位。
+    "status",
+    "updated_at",
+    "operator",
 )
+
+# 写入侧兜底默认值：parser 只负责"从 eve.json 里能取到什么"，不负责状态字段。
+# status 是 NOT NULL，缺值时必须回落 'new'；updated_at/operator 允许 NULL。
+_COLUMN_DEFAULTS: dict[str, object] = {"status": "new"}
 
 INSERT_EVENT_SQL = (
     f"INSERT OR IGNORE INTO events ({', '.join(COLUMNS)}) "
@@ -129,9 +146,25 @@ def migrate(conn: sqlite3.Connection) -> None:
     不能靠"删卷重建"绕过，所以显式检查并 ALTER。
     老行的 ts_utc 为 NULL（不回填）：回填要全表改写，代价与风险都不值得，
     需要时用一次性脚本处理，查询侧用 COALESCE(ts_utc, timestamp) 兜底即可。
+
+    处置状态三列同理：status 用 `ADD COLUMN ... NOT NULL DEFAULT 'new'`，
+    SQLite 允许带常量默认值的 NOT NULL 加列，老行会被一次性填成 'new'，
+    不需要 UPDATE 回填；updated_at/operator 保持 NULL（表示"从未处置"）。
+    每列都先查 PRAGMA，重复调用不会报 duplicate column name。
     """
-    if "ts_utc" not in _table_columns(conn, "events"):
+    existing = _table_columns(conn, "events")
+    if "ts_utc" not in existing:
         conn.execute("ALTER TABLE events ADD COLUMN ts_utc TEXT")
+    if "status" not in existing:
+        conn.execute("ALTER TABLE events ADD COLUMN status TEXT NOT NULL DEFAULT 'new'")
+    if "updated_at" not in existing:
+        conn.execute("ALTER TABLE events ADD COLUMN updated_at TEXT")
+    if "operator" not in existing:
+        conn.execute("ALTER TABLE events ADD COLUMN operator TEXT")
+    # 索引必须在补列之后建：老库缺 status 列时，先建索引会报 no such column
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_events_status_ts ON events (status, ts_epoch)"
+    )
 
 
 def init_schema(conn: sqlite3.Connection) -> None:
@@ -148,6 +181,22 @@ def read_state(conn: sqlite3.Connection, shard: str) -> tuple[int, int]:
     if row is None:
         return 0, 0
     return int(row[0]), int(row[1])
+
+
+def _row_values(row: dict) -> tuple:
+    """把一行业务 dict 转成与 COLUMNS 同序的值元组。
+
+    为什么不在 parser 里补 status：parser 的职责是"从 eve.json 解出能解出的字段"，
+    状态字段根本不是引擎产出的概念。把兜底放在写库前的最后一刻，风险面只有这一个函数：
+    缺键或显式 None 时按 _COLUMN_DEFAULTS 回落，保证 NOT NULL 列永远有合法值。
+    """
+    values = []
+    for col in COLUMNS:
+        value = row.get(col)
+        if value is None and col in _COLUMN_DEFAULTS:
+            value = _COLUMN_DEFAULTS[col]
+        values.append(value)
+    return tuple(values)
 
 
 def write_batch(
@@ -168,10 +217,7 @@ def write_batch(
     try:
         if rows:
             before = conn.total_changes
-            conn.executemany(
-                INSERT_EVENT_SQL,
-                [tuple(row.get(col) for col in COLUMNS) for row in rows],
-            )
+            conn.executemany(INSERT_EVENT_SQL, [_row_values(row) for row in rows])
             inserted = conn.total_changes - before
         conn.execute(
             UPSERT_STATE_SQL,

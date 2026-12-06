@@ -47,7 +47,9 @@ replay:
 	@exit 1
 else
 replay:
-	@echo "[replay] 回放 data/$(PCAP) → out/eve.json"
+	@echo "[replay] 回放 data/$(PCAP) → out/eve.json（会先清空上一次的 eve.json/fast.log）"
+	@echo "[replay] 注意：常驻的在线抓包服务还在跑时请先 make down，否则截断会让它的写入位置错乱"
+	docker compose run --rm --entrypoint sh suricata -c "rm -f /var/log/suricata/eve.json /var/log/suricata/fast.log"
 	docker compose run --rm suricata -r /data/$(PCAP) -l /var/log/suricata -c /etc/suricata/suricata.yaml
 endif
 

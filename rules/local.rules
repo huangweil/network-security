@@ -6,10 +6,29 @@
 #   - 每条规则必须在 rules/README.md 里写清：检测什么 / 为什么 / 已知绕过
 #   - 这里的规则是 F5 指标的来源，规则一改必须重跑 make validate
 #
-# 当前状态：M0 骨架阶段，只有文件占位（0 条规则，Suricata 可正常启动，
-# 只是不会产生 alert）。M6 会补齐 >= 5 条，覆盖端口扫描 / 爆破 / Web 攻击 /
-# DNS 异常 / C2 心跳。
-#
 # 语法校验（0 error 才算通过）：
 #   docker compose exec suricata suricata -T -c /etc/suricata/suricata.yaml
 # =============================================================================
+
+# sid 1000001：SYN 端口扫描
+# 为什么用 threshold type both 而不是裸 flags:S：
+#   裸规则会对 200 个 SYN 包各告警一次，把"一次扫描"拆成 200 条噪声；
+#   type both 表示"命中累计到 count 次后告警一次，然后在 seconds 内不再告警"，
+#   200 包扫描 ≈ 1 条告警，误报量和后续聚合成本都可控。
+# track by_src：以源 IP 为单位计数，符合"一台主机扫一批端口"的语义。
+# 为什么看 1:1024：well-known 端口扫描是最典型的侦察行为；1025 以上交给 M6 再补。
+# 为什么必须写 flow:to_server（踩过 -T 警告才发现的）：
+#   规则里目的地址用了变量 $HOME_NET，Suricata 会尝试自动生成"反向（toclient）"
+#   版本；但 SYN-only 规则反向不成立，于是抛警告并禁用反向方向：
+#   "rule 1000001: SYN-only to port(s) 1:1024 w/o direction specified,
+#    disabling for toclient direction"
+#   显式声明 flow:to_server 后不再生成反向规则，-T 才做到 0 警告。
+alert tcp any any -> $HOME_NET 1:1024 ( \
+    msg:"LOCAL SYN port scan detected"; \
+    flow:to_server; \
+    flags:S; \
+    threshold: type both, track by_src, count 50, seconds 10; \
+    classtype:attempted-recon; \
+    sid:1000001; \
+    rev:1; \
+)

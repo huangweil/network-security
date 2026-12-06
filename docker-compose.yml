@@ -23,6 +23,20 @@ services:
       - ./data:/data:ro
       # 输出目录可写：eve.json / fast.log / stats.log 落这里，后端也从这里读
       - ./out:/var/log/suricata
+    # 为什么覆盖 entrypoint（实测踩过的坑）：
+    # 镜像自带 docker-entrypoint.sh 在检测到 sys_nice/net_admin 后会执行
+    # `chown -R suricata:suricata /etc/suricata`，而本项目要求 rules/ 与配置以只读挂载，
+    # chown 在只读文件系统上必然报 "Read-only file system"，脚本 set -e 直接退出（exit 1）。
+    # 直接指向二进制可以跳过这段权限修补逻辑。
+    entrypoint: ["/usr/bin/suricata"]
+    # 为什么必须用 root（实测踩过的坑，不是图省事）：
+    # 先用镜像内的 suricata 用户(998)跑，在线模式直接报
+    #   "af-packet: eth0: failed to create AF_PACKET socket: Operation not permitted"
+    # 即使 cap_add 了 NET_RAW 也一样：Linux 下非 root 进程拿不到 effective/ambient 权限，
+    # 只有 uid 0 才能让 cap_add 真正生效。镜像自带的 entrypoint 在缺 cap 时也是回落到 root。
+    # 风险控制：以下三条必须同时成立才允许 root 跑抓包
+    #   1) 容器不映射任何端口；2) rules/ 与 data/ 只读挂载；3) 镜像 tag 锁死版本。
+    user: "0:0"
     # 在线 IDS 模式常驻（M1 起也会用 make replay 走 -r 单次回放）
     command:
       - "-i"

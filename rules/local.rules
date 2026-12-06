@@ -32,3 +32,106 @@ alert tcp any any -> $HOME_NET 1:1024 ( \
     sid:1000001; \
     rev:1; \
 )
+
+# sid 1000002：慢速 / 高端口扫描（外部 → 内网）
+# 为什么和 1000001 分开而不是改阈值：
+#   1000001 的 50 次/10 秒只抓"快扫"，把窗口拉长到 300 秒会让快扫在 300 秒内
+#   反复告警（同一台机器扫 200 个端口只该报 1 次）。拆成两条、端口段互斥
+#   （1–1024 / 1025–65535），一次扫描只会命中其中一条，不产生重复计数。
+# 为什么源限定 $EXTERNAL_NET：
+#   慢扫规则只有"计数"没有"端口离散度"能力。若允许内网源，正常的 8080/8443
+#   长连接（例如每 10 秒一次的健康检查、轮询）在 300 秒内累到 10 次就会误报。
+#   外部→内网高端口的低速 SYN 才是明确的侦察行为；内网慢扫是已知漏检（写进 README）。
+# threshold type both：窗口内只告警一次。实测首次告警的 SYN 序号会随回放线程调度浮动
+#   （同一 pcap 多跑几次不是固定第 10 个），但"窗口内 1 条"和"少于阈值 0 条"是稳定的。
+alert tcp $EXTERNAL_NET any -> $HOME_NET 1025:65535 ( \
+    msg:"LOCAL slow high-port scan from external host"; \
+    flow:to_server; \
+    flags:S; \
+    threshold: type both, track by_src, count 10, seconds 300; \
+    classtype:attempted-recon; \
+    sid:1000002; \
+    rev:1; \
+)
+
+# sid 1000003：HTTP URI SQL 注入
+# 为什么用 http.uri + pcre 而不是 content：
+#   SQLi 的关键词可以被空格、+、%20、/**/ 任意替换，content 只能匹配固定字节；
+#   pcre 的分支才能同时覆盖 "union select" / "union+select" / "union/**/select"。
+# 为什么同时写 ' 和 %27 两种形式：
+#   不同版本的 http.uri 归一化程度不同（有的把 %27 解码成 '，有的保留原样），
+#   两种形式都写才能在同一份规则里覆盖；这不是"放宽"，是把已知实现差异显式化。
+# 为什么大小写用 /i 而不是把每个字母都列两遍：
+#   SQL 关键字大小写不敏感，/i 是唯一不会漏掉 uNiOn/SeLeCt 这种混写的写法。
+# 为什么没有 threshold：
+#   一次注入就是一次攻击，逐请求告警才能不漏"只打一发"的探测；噪声留给 M10 聚合。
+# 已知绕过（实测/预判见 README）：POST body、双重编码 %2527、%55%4E%49%4F%4E、注释拆词 UN/**/ION。
+alert http any any -> $HOME_NET $HTTP_PORTS ( \
+    msg:"LOCAL HTTP SQL injection attempt in URI"; \
+    flow:established,to_server; \
+    http.uri; \
+    pcre:"/(?:union(?:\s|\+|%20|\/\*.*?\*\/)+(?:all(?:\s|\+|%20)+)?select|(?:'|%27)(?:\s|\+|%20)*(?:or|and)(?:\s|\+|%20)+(?:'|%27)?\d|(?:sleep|benchmark|pg_sleep)(?:\s|\+|%20)*\(|information_schema)/i"; \
+    classtype:web-application-attack; \
+    sid:1000003; \
+    rev:1; \
+)
+
+# sid 1000004：SSH 暴力破解（按连接次数）
+# 为什么窗口是 300 秒而不是 60 秒（这是本项目踩过的坑）：
+#   攻击脚本常见 25 秒一次尝试，60 秒窗口里只能累计 2–3 次。
+#   照抄公开规则的 "count 5, seconds 60" 会直接漏报；本规则把窗口拉到 300 秒，
+#   5 次 × 25 秒 = 100 秒必然落在窗口内。
+#   对照实验（同一 pcap）：count 5/seconds 60 连跑 3 次均 0 告警；本规则每次稳定 1 条。
+#   注意首次告警的具体尝试序号会随回放线程调度浮动，README 只承诺"≥1 条"。
+# 为什么看 SYN 而不是 SSH 认证失败：
+#   Suricata 没有"认证失败次数"这类关键字；能稳定跨版本用的是"同一源反复建连"。
+#   代价是：成功登录但频繁重连的正常运维也会计数，靠阈值和负样本控制。
+# 为什么用 $SSH_PORTS 变量：22 与 2222 都是常见 SSH 端口，变量在 suricata.yaml 里统一维护。
+alert tcp any any -> $HOME_NET $SSH_PORTS ( \
+    msg:"LOCAL SSH brute force (repeated connections, 300s window)"; \
+    flow:to_server; \
+    flags:S; \
+    threshold: type both, track by_src, count 5, seconds 300; \
+    classtype:attempted-admin; \
+    sid:1000004; \
+    rev:1; \
+)
+
+# sid 1000005：DNS 超长查询名（隧道 / 数据外带）
+# 为什么看"首标签长度"而不是整串域名长度：
+#   正常业务的 CDN 子域可能整体很长（多级子域），但首标签通常很短；
+#   DNS 隧道把编码数据塞进最左标签，首标签会显著变长。锚定 ^[a-z0-9]{40,}\.
+#   只抓这个特征，比"域名总长 > 50"更不容易误报。
+# 为什么不用 threshold：
+#   隧道本来就是低频持续查询，压噪会把"单发外带"漏掉；长标签本身已经足够特异。
+# 已知绕过：DoH（443/TLS）里看不到 DNS、标签拆分到多级（每段 < 40）、
+#           长度 39 的短标签隧道（阈值边界，README 有变异预判）。
+alert dns any any -> any 53 ( \
+    msg:"LOCAL DNS query with long leading label (possible tunnel)"; \
+    flow:to_server; \
+    dns.query; \
+    pcre:"/^[a-z0-9]{40,}\./"; \
+    classtype:bad-unknown; \
+    sid:1000005; \
+    rev:1; \
+)
+
+# sid 1000006：C2 心跳（固定端口 + 小包 + 固定间隔）
+# 为什么用端口 + dsize + 计数，而不是匹配某个 Payload 字符串：
+#   自研样本里的 "BEACON-..." 是自己的字符串，规则若只认它，就变成"只认得自己的样本"。
+#   心跳的可观测共性其实是"同一源、固定端口、持续发小包"，因此只依赖这三要素。
+# 为什么是 1<>64 字节：
+#   心跳包通常只带会话 ID / 状态位，远小于正常业务报文；上限 64 也把大文件传输排除。
+# 为什么 threshold type both：
+#   一台被控主机每 30 秒一跳，若逐包告警会 5 分钟刷 10 条；both 让一个窗口只报 1 条
+#   （实测 12 跳稳定 1 条；首次告警落在第几跳随线程调度浮动）。
+# 已知绕过：换端口（非 4444）、心跳包 > 64 字节、低频（300 秒内不足 4 次）。
+alert tcp $HOME_NET any -> any 4444 ( \
+    msg:"LOCAL possible C2 heartbeat (fixed port, small payload)"; \
+    flow:to_server,established; \
+    dsize:1<>64; \
+    threshold: type both, track by_src, count 4, seconds 300; \
+    classtype:trojan-activity; \
+    sid:1000006; \
+    rev:1; \
+)

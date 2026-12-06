@@ -5,23 +5,56 @@
 
 ## 约定
 
-- 生成脚本：`gen_pcap.py`（M7 落地），固定随机种子，同一提交重跑结果一致
+- 生成脚本：`gen_pcap.py`（M6 已扩展到 7 个样本），固定时间戳与端口，同一提交重跑结果一致
 - 每类样本一个文件，命名 `场景.pcap`，例如 `scan_syn.pcap` / `bruteforce_ssh.pcap`
-- 单文件建议 1k–50k 包；超过 50MB 一律不入库
-- 需要 ≥4 类攻击 + ≥1 类正常流量（负样本基线）
-- 每个 pcap 必须配一份 `validation/ground_truth/<同名>.json` 写明期望
+- 每个 pcap 必须配一份 `validation/ground_truth/<同名>.json` 写明期望（M8 落地，目前为空）
+- 单文件建议 1k–50k 包；**当前 M6 样本刻意控制在"最小可验证"（10–200 包）**，
+  与 1k 目标的差距见下方"与 M7 的差距"，不假装达标
+- 超过 50MB 一律不入库
 
-## 当前状态（M3）
+## 当前状态（M6）
 
-| 文件 | 内容 | 产生方式 |
-|---|---|---|
-| `scan_syn.pcap` | 10.0.0.66 扫描 10.0.0.5 的 1–200 端口（200 包） | `python data/gen_pcap.py` |
-| `web_dns_tls.pcap` | 正常 DNS 查询/响应 + HTTP 请求/响应 + TLS 1.2 握手（16 包） | 同上 |
-| `samples/web_dns_tls.eve.jsonl` | 上面 pcap 回放后**真实**产出的 dns/http/tls 行（4 行） | `make replay FILE=web_dns_tls.pcap` 后摘录 |
+生成命令（项目 venv 里装了 scapy）：
 
-`samples/` 是字段名依据：解析器映射与测试样例行都以这些真实行为准，
-避免凭印象编字段（例如 `http` 对象真的没有 `http_method` 键）。
+```bash
+.venv/Scripts/python.exe data/gen_pcap.py      # Windows
+python data/gen_pcap.py                        # Linux/macOS
+```
 
-TLS 段用的是真实抓取的 ClientHello/ServerHello 字节（内嵌在 `gen_pcap.py`，
-来源见文件注释）——手拼的 hello 结构合法但 Suricata 不建事务，
-详见 `agent-log/bugs.md` B6/B7。
+| 文件 | 内容 | 包数 | 时间窗（UTC） | 对应规则 |
+|---|---|---|---|---|
+| `scan_syn.pcap` | 10.0.0.66 对 10.0.0.5 的 1–200 端口 SYN 快扫 | 200 | 10:00:00.000 ~ 10:00:00.398 | 1000001 |
+| `web_dns_tls.pcap` | 正常 DNS 查询/响应 + HTTP 请求/响应 + TLS 1.2 握手（负样本） | 16 | 10:00:10.000 ~ 10:00:12.006 | 无（必须 0 告警） |
+| `sqli_http.pcap` | 6 种 SQLi URI 变体 + 1 条正常搜索（`union+station`） | 49 | 10:20:00.000 ~ 10:20:06.006 | 1000003 |
+| `bruteforce_ssh.pcap` | 10 次 SSH 连接尝试，严格 25s 间隔 | 70 | 10:30:00.000 ~ 10:33:45.006 | 1000004 |
+| `dns_tunnel.pcap` | 5 次首标签 48 字符的 DNS 查询 + 响应 | 10 | 10:40:00.000 ~ 10:40:04.001 | 1000005 |
+| `c2_heartbeat.pcap` | 12 次 30s 间隔、16 字节心跳到 203.0.113.10:4444 | 72 | 10:50:00.000 ~ 10:55:30.005 | 1000006 |
+| `scan_slow.pcap` | 外部主机 203.0.113.66 每 20s 扫一个高端口（2000–2019） | 20 | 11:00:00.000 ~ 11:06:20.000 | 1000002 |
+
+`data/samples/web_dns_tls.eve.jsonl` 是 M3 解析器的字段依据：
+上面两个老样本（`scan_syn.pcap`、`web_dns_tls.pcap`）的生成代码与字节流在 M6 中**未改动**
+（本次重跑前后 SHA256 一致），所以样例行仍然有效。
+
+## 为什么自造样本而不是下载公开 pcap
+
+1. 公开 pcap 的包数、时间窗、源 IP 不可控，`ground_truth` 没法写死，指标不可复算；
+2. 自造样本可以精确控制"哪一包该告警"，漏报/误报才有意义；
+3. 每类样本单独一个文件、时间窗互不重叠，回放单个文件就能把某条规则的行为隔离出来。
+
+## 与 M7 的差距（如实标注）
+
+M7 的分阶段验收口径是"4 类攻击 + 1 类正常，每个 pcap 1k–50k 包"。本次 M6 的样本：
+
+- 满足"场景覆盖"与"可复算"，但**包数规模不足 1k**；
+- 没有 `validation/ground_truth/*.json`（M8 才写）；
+- 因此 **M7/M8/M9 尚未完成**，这里不声称已达标。
+
+M7 的下一步应是在本脚本基础上循环放大流量（保持时间窗与阈值关系不变），补正常基线与 ground truth。
+
+## 已知限制
+
+- `bruteforce_ssh.pcap` 只做 banner 交换，没有完整的 SSH 密钥/密码认证过程；
+  规则只看 SYN，解析器也未启用 `ssh` app-layer，因此不影响本阶段验证，但不能当作真实 SSH 会话样本。
+- `c2_heartbeat.pcap` 每跳新建一条 TCP 连接，用于稳定产生 `established` 状态；
+  真实 C2 可能复用长连接，规则对此两种形态都适用（只看已建连后的小包）。
+- 所有样本时间戳写死为 2026-01-01，回放时 Suricata 使用 pcap 内时间，与宿主机当前时间无关。

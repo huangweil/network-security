@@ -97,3 +97,46 @@
 - **补充**：这条与计划里"不改 suricata.yaml"冲突，属于实测后必须改的偏差，
   改动只在 tls 段（app-layer + eve-log 各一处），已在上面的文件里注明原因。
 
+## B8. 给 events 加 NOT NULL 新列后，采集器会一条也写不进去
+
+- **怎么发现**：实现前置变更前先读 `db.py`：`INSERT_EVENT_SQL` 是把整个 `COLUMNS`
+  展开成显式列名的（不是 `INSERT INTO events VALUES (...)`），而 `write_batch` 用
+  `row.get(col)` 取值。parser 的产出里没有 `status` 键 → 传进去的就是 NULL。
+- **怎么验证**：直接构造一次插入，把 `status` 显式写 NULL，
+  SQLite 报 `sqlite3.IntegrityError: NOT NULL constraint failed: events.status`。
+  再用 `test_db.py::test_write_batch_defaults_status_without_parser_change` 断言：
+  真实 parser 产出的行（不含 status）经 `write_batch` 后库里是 `('new', None, None)`。
+- **怎么修**：在 `db.py` 里加 `_COLUMN_DEFAULTS = {"status": "new"}` 与 `_row_values()`，
+  缺键或显式 None 时回落默认值。**不改 parser**，因为处置状态不是引擎产出的概念，
+  塞进解析契约会让后面 M10 的状态流转逻辑和解析逻辑缠在一起。
+- **没发现会怎样**：`init_schema`、`suricata -T`、`/health` 全是绿的，但采集器日志刷
+  `IntegrityError`，`/api/alerts` 永远返回空——排查方向会被"接口是不是写错了"带偏，
+  而问题其实在写库那一层。
+
+## B9. 状态索引写进 SCHEMA 会让老库升级直接失败
+
+- **怎么发现**：第一版把 `CREATE INDEX ... ON events (status, ts_epoch)` 和其它索引一起写在
+  `SCHEMA` 里，然后注意到 `init_schema` 的执行顺序是 `executescript(SCHEMA)` → `migrate()`。
+  老库此时还没有 `status` 列，建索引必然报 `no such column: status`。
+- **怎么验证**：`test_db.py::test_migrate_legacy_db_adds_state_columns` 用 17 列的 M3 结构建库，
+  再跑 `init_schema`；索引断言 `idx_events_status_ts` 存在。若索引留在 SCHEMA 里，这条用例会先炸在
+  `executescript` 阶段。
+- **怎么修**：索引从 `SCHEMA` 移到 `migrate()` 的 ALTER 之后，并在两处都写明原因。
+- **没发现会怎样**：空库（新装）一切正常，只有挂载了历史 `db-data` 卷的机器启动即崩，
+  报错是"no such column"而不是"迁移失败"，很容易被误判成 SQLite 版本问题。
+
+## B10. 文本模式读规则文件，把 CRLF 悄悄改成 LF
+
+- **怎么发现**：通过接口关闭 sid 1000001 后 `git diff --stat` 显示 9 行变更（符合预期），
+  但同时出现 `warning: in the working copy of 'rules/local.rules', LF will be replaced by CRLF`。
+  用字节统计一看：工作区文件已经是 `CRLF 0 / LF 34`，而 `git show HEAD:rules/local.rules` 是 `CRLF 34`。
+- **怎么验证**：`python -c "d=open('rules/local.rules','rb').read();print(d.count(b'\r\n'), d.count(b'\n'))"`；
+  再对比 `git show HEAD:rules/local.rules` 的字节。根因是 `open(..., encoding="utf-8")` 的通用换行转换，
+  内存里 CRLF 已变 LF，`_newline_of()` 永远只会探测到 `"\n"`。
+- **怎么修**：`_read_text` 改为 `open(path, encoding="utf-8", newline="")`；补
+  `test_toggle_preserves_crlf_newlines`：把临时规则文件改成 CRLF，toggle 两次后断言
+  字节里 `CRLF` 数 == `LF` 数（无裸 LF）且内容与原始一致。
+- **没发现会怎样**：Windows 工作区里每启停一次规则，整份 `local.rules` 在 git 眼里都是"全文件重写"，
+  code review 看不出真实改动；更糟的是若有人按 CRLF 写了多行规则再被转成 LF，
+  `\` 续行的解析在某些工具链下会出现意外行为。
+

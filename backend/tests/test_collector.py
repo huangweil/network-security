@@ -251,3 +251,31 @@ def test_cli_once_mode_drains_and_exits(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr.decode("utf-8", errors="replace")
     assert _count(dbp) == 500
     assert _distinct_fingerprints(dbp) == 500
+
+
+# ------------------------------------------------------------------ 用例 7：五类混排入库
+def test_five_event_types_ingested(tmp_path: Path) -> None:
+    """M3 验收：采集器把 alert/flow/dns/http/tls 全部落库，且 payload 不是 base64。"""
+    eve = tmp_path / "eve.json"
+    dbp = tmp_path / "td.db"
+    # 每 10 行一条 alert，其余在 flow/dns/http/tls 之间轮换
+    write_lines(eve, 40, kinds=("flow", "dns", "http", "tls"), alerts_every=10)
+
+    collector = _new_collector(eve, dbp)
+    try:
+        assert collector.drain() == 40
+    finally:
+        collector.close()
+
+    types = {row[0] for row in _query(dbp, "SELECT DISTINCT event_type FROM events")}
+    assert types == {"alert", "flow", "dns", "http", "tls"}, f"实际入库类型：{sorted(types)}"
+
+    # payload 只能是明文或 NULL，不能出现 base64 原文；本批造数没有 payload，应全为 NULL
+    assert _query(dbp, "SELECT COUNT(*) FROM events WHERE payload IS NOT NULL")[0][0] == 0
+
+    # ts_utc 必须写入（M3 新增列），格式以 Z 结尾
+    bad_ts = _query(
+        dbp,
+        "SELECT COUNT(*) FROM events WHERE ts_utc IS NULL OR ts_utc NOT LIKE '%Z'",
+    )[0][0]
+    assert bad_ts == 0, "ts_utc 缺失或格式不对"

@@ -64,3 +64,36 @@
 - **没发现会怎样**：会误以为去重失效而去改指纹、改 SQL，越改越乱；
   或者 M9 直接对整表算 TP/FP，把两次运行混在一起，指标无法复算。
 
+## B6. 手写的 TLS ClientHello 结构合法，但 Suricata 根本不建事务
+
+- **怎么发现**：M3 为拿真实 dns/http/tls 字段，先用 scapy 手拼 TLS 1.2 ClientHello
+  （record 0x16 + handshake 0x01 + server_name 扩展），回放后 `dns`、`http` 都有，
+  唯独 `tls` 事件缺失；`flow` 事件里 `app_proto` 已经是 `tls`。
+- **怎么验证**：看 `stats.app_layer`：`flow.tls=1` 但 `tx.tls=0`、`error.tls` 全 0 ——
+  说明解析器没建立事务，而不是解析报错。用 scapy 自带 TLS 层反解析我拼的字节是成功的，
+  所以"结构看着对"完全不足以判断 Suricata 认不认。
+- **怎么修**：不再手拼。用本机 openssl 起 `s_server`、用 TCP 中继把真实
+  `s_client` 握手字节录下来，只取 ClientHello(214B) 与 ServerHello(70B) 两条 record，
+  以 hex 常量内嵌进 `data/gen_pcap.py`（附来源注释）。这样脚本仍可离线重跑、字节一致，
+  而 Suricata 能立刻产出 `{"sni": "example.com", "version": "TLS 1.2"}`。
+- **没发现会怎样**：会误判成"TLS 解析器没开"，去反复改 `app-layer` 配置；
+  或者更糟——直接照文档猜 `tls.sni` 之类字段名写进解析器，等 M4 前端才发现对不上。
+
+## B7. eve-log 的 `tls` 类型没有 `enabled` 子键，写了只出空对象
+
+- **怎么发现**：B6 换成真实握手字节后，仍有 `app_layer.tx.tls=0`、`tls` 对象为 `{}`；
+  但用镜像自带的默认配置 `-c /etc/suricata.dist/suricata.yaml` 回放同一 pcap，
+  `tls` 对象就有 `sni/version`。
+- **怎么验证**：`suricata --dump-config | grep -Ei 'tls'` 对比两份配置：
+  默认配置是 `outputs.*.eve-log.types.*.tls.extended = yes`，
+  我们写的是 `- tls: enabled: yes`（`enabled` 不是 tls 类型的合法子键，静默被忽略）；
+  同时 `app-layer.protocols.tls` 补上 `detection-ports.dp: 443`。
+  改完再 dump：`extended = yes` 生效，事件立刻带上 sni/version。
+- **怎么修**：`suricata.yaml` 的 `eve-log.types` 改成
+  `- tls: { extended: yes }`，并给 `app-layer.protocols.tls` 加 `detection-ports`。
+  `suricata -T` 复测仍是 0 error 0 warning。
+- **没发现会怎样**：`tls` 事件会一直存在但全是空对象，前端/M4 无法展示 SNI 与版本；
+  更隐蔽的是"事件数量对得上"，指标层面看不出异常，只能靠人翻 raw_json 才发现。
+- **补充**：这条与计划里"不改 suricata.yaml"冲突，属于实测后必须改的偏差，
+  改动只在 tls 段（app-layer + eve-log 各一处），已在上面的文件里注明原因。
+

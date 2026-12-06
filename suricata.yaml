@@ -44,6 +44,14 @@ app-layer:
         enabled: yes
     tls:
       enabled: yes
+      # 为什么必须写 detection-ports（实测踩坑）：
+      # 只写 enabled: yes 时 Suricata 会按端口把流标成 app_proto=tls，但不注册 TLS 解析器，
+      # 结果是 app_layer.tx.tls=0、eve.json 里的 tls 对象是空 {}。
+      # 补上 detection-ports 后解析器才介入，才能拿到 sni/version/指纹等字段。
+      detection-ports:
+        dp: 443
+      # 从 ClientHello 生成 JA3 指纹，便于后续告警研判（M10 会用到）
+      ja3-fingerprints: auto
 
 # ------------------------------------------------ 输出
 # 输出是采集器的输入契约：改这里的字段等于改后端解析逻辑，必须同步改 backend/app。
@@ -65,8 +73,11 @@ outputs:
             enabled: yes
         - http:
             enabled: yes
+        # 为什么是 extended: yes 而不是 enabled: yes（实测踩坑）：
+        # eve-log 的 tls 类型没有 enabled 子键，写 enabled 不报错但只产出空对象 {},
+        # 只有 extended: yes 才会把 sni / version / 证书等字段写出来。
         - tls:
-            enabled: yes
+            extended: yes
         - stats:
             enabled: yes
             totals: yes

@@ -15,7 +15,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Iterable, Sequence
 
-# 事件表：本轮只落 alert / flow（M2 范围），dns/http/tls 由 M3 补齐。
+# 事件表：alert / flow / dns / http / tls 五类统一入库（M3 起），stats 等统计事件跳过。
 # fingerprint 唯一索引是"重复写入不产生重复行"的最后一道闸：
 # offset 保证正常续传不重读，这道闸保证 kill -9 后重放同一批也不会翻倍。
 SCHEMA = """
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS events (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     fingerprint  TEXT    NOT NULL UNIQUE,  -- sha1(原始行字节)，幂等键
     timestamp    TEXT    NOT NULL,         -- Suricata 原样 ISO8601（保留时区写法）
+    ts_utc       TEXT,                     -- 规范 UTC 串（...Z），前端展示/字符串排序用
     ts_epoch     REAL,                     -- 时间窗过滤用；解析失败为 NULL，但行不丢
     event_type   TEXT    NOT NULL,
     flow_id      INTEGER,
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS collector_state (
 COLUMNS: tuple[str, ...] = (
     "fingerprint",
     "timestamp",
+    "ts_utc",
     "ts_epoch",
     "event_type",
     "flow_id",
@@ -113,9 +115,29 @@ def connect(db_path: str, *, writable: bool = True) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """取表已有列名；表不存在时返回空集合。"""
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """幂等列迁移：给已存在的老库补新列。
+
+    为什么需要：`CREATE TABLE IF NOT EXISTS` 对已存在的表不会加列，而
+    `INSERT INTO events (<COLUMNS>)` 一旦列数对不上会直接报 "table events has no
+    column named ts_utc"，采集器就再也写不进去。线上卷 db-data 已有历史数据，
+    不能靠"删卷重建"绕过，所以显式检查并 ALTER。
+    老行的 ts_utc 为 NULL（不回填）：回填要全表改写，代价与风险都不值得，
+    需要时用一次性脚本处理，查询侧用 COALESCE(ts_utc, timestamp) 兜底即可。
+    """
+    if "ts_utc" not in _table_columns(conn, "events"):
+        conn.execute("ALTER TABLE events ADD COLUMN ts_utc TEXT")
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
-    """建表建索引，幂等（IF NOT EXISTS），每次启动都可以安全调用。"""
+    """建表建索引 + 补列，幂等，每次启动都可以安全调用。"""
     conn.executescript(SCHEMA)
+    migrate(conn)
 
 
 def read_state(conn: sqlite3.Connection, shard: str) -> tuple[int, int]:

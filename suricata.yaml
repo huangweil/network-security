@@ -1,0 +1,78 @@
+%YAML 1.1
+---
+# 为什么自己维护一份精简配置，而不是照抄镜像里那份上千行默认配置：
+#   1) 本项目只做 IDS（不启 IPS/inline），默认配置里大量 inline/NFQ 段落用不上；
+#   2) 配置文件必须能在 2 分钟内读完，才能被 review，也才能解释每条决策；
+#   3) 未显式声明的检测参数（detect-engine、stream、host-os-policy 等）由 Suricata
+#      内置默认值补齐，不需要在这里抄一遍。
+#
+# 校验方式：suricata -T -c /etc/suricata/suricata.yaml （0 error 才算通过）
+
+# ------------------------------------------------ 网络变量
+# HOME_NET 覆盖率 10/8、172.16/12、192.168/16：本项目自造的 pcap 全落在内网段，
+# 这样 EXTERNAL_NET 取反集后，自研规则里的方向（内→外 / 外→内）才有意义。
+vars:
+  address-groups:
+    HOME_NET: "[10.0.0.0/8,172.16.0.0/12,192.168.0.0/16]"
+    EXTERNAL_NET: "!$HOME_NET"
+  port-groups:
+    HTTP_PORTS: "[80,8080,8000]"
+    SSH_PORTS: "[22,2222]"
+    DNS_PORTS: "53"
+    SHELLCODE_PORTS: "!80"
+
+# ------------------------------------------------ 规则
+# 只加载仓库里的自研规则；镜像自带的 ET/open 规则集不参与本项目指标，
+# 否则 F5 的误报口径会被第三方规则拖乱。
+default-rule-path: /etc/suricata/rules
+rule-files:
+  - local.rules
+
+default-log-dir: /var/log/suricata
+
+# ------------------------------------------------ 应用层协议
+# 显式打开 http / dns / tls：M3 解析器需要这三类事件做五元组归一化，
+# 关掉的话 eve.json 里只有 alert/flow，前端就少一半数据。
+app-layer:
+  protocols:
+    http:
+      enabled: yes
+    dns:
+      tcp:
+        enabled: yes
+      udp:
+        enabled: yes
+    tls:
+      enabled: yes
+
+# ------------------------------------------------ 输出
+# 输出是采集器的输入契约：改这里的字段等于改后端解析逻辑，必须同步改 backend/app。
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert:
+            # payload 是 base64；payload-printable 是明文，解析器优先读明文
+            payload: yes
+            payload-printable: yes
+            packet: no
+            metadata: yes
+        - flow:
+            enabled: yes
+        - dns:
+            enabled: yes
+        - http:
+            enabled: yes
+        - tls:
+            enabled: yes
+        - stats:
+            enabled: yes
+            totals: yes
+            threads: no
+  # fast.log 只用来人眼快速确认"规则真的命中了"，指标一律以 eve.json 为准
+  - fast:
+      enabled: yes
+      filename: fast.log
+      append: yes

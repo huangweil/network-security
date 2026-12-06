@@ -1,0 +1,59 @@
+# Python字节码、编译缓存
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Python虚拟环境（常用venv / .venv / env）
+venv/
+.venv/
+env/
+ENV/
+
+# 项目打包构建产物
+dist/
+build/
+node_modules/
+*.egg-info/
+*.egg
+
+# 程序日志文件
+*.log
+logs/
+
+# codebuddy文件
+.codebuddy/
+CODEBUDDY.md
+
+# IDE编辑器配置文件
+# VSCode
+.vscode/
+*.code-workspace
+# PyCharm
+.idea/
+*.iml
+
+# 本地环境变量、密钥配置，防止密钥泄露
+.env
+.env.local
+
+# 数据集：脚本和 README 要入库，真实 pcap 一律不入库（防止误提交大文件）
+data/*.pcap
+!data/README.md
+dataset/
+*.pcap
+
+# 引擎输出与本地数据库（生成物，可重跑得到，不入库）
+out/*
+!out/.gitkeep
+*.db
+*.db-journal
+*.sqlite
+
+# 测试与构建缓存
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 操作系统自动生成的垃圾文件
+.DS_Store
+Thumbs.db

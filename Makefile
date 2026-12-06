@@ -1,0 +1,60 @@
+# =============================================================================
+# 流量威胁检测系统 —— 操作入口
+# 为什么收口到 Makefile：验收命令必须唯一且可复制，避免"我这儿能跑"的扯皮。
+# 每个目标都可重复执行，不会因为跑第二遍把状态搞脏。
+#
+# 端口优先级：命令行 > .env > 这里的默认值。用 make health PORT=8080 覆盖。
+# =============================================================================
+
+PORT   ?= 8000
+FILE   ?=
+PYTHON ?= python
+PCAP   := $(notdir $(FILE))
+
+.PHONY: help up down ps logs health replay validate clean
+
+help:
+	@echo "make up                 启动 suricata + backend（后台运行）"
+	@echo "make down               停止并删除容器（保留 SQLite 卷）"
+	@echo "make ps                 查看服务状态"
+	@echo "make logs               跟踪后端日志（Ctrl+C 退出）"
+	@echo "make health             冒烟测试 GET /health（PORT 可覆盖，默认 8000）"
+	@echo "make replay FILE=x.pcap 用引擎单次回放 data/ 下的 pcap，结果写 out/"
+	@echo "make validate           回放全部 pcap 并比对 ground_truth（M9 实现）"
+	@echo "make clean              停服务并删除 SQLite 卷（数据会丢，慎用）"
+
+up:
+	docker compose up -d --build
+	@echo "[up] 等服务就绪（首次拉镜像/构建较慢），随后执行：make health"
+
+down:
+	docker compose down
+
+ps:
+	docker compose ps
+
+logs:
+	docker compose logs -f backend
+
+health:
+	curl -fsS http://localhost:$(PORT)/health
+
+# 回放是"引擎本体 + 现成 pcap"的最小闭环：
+# 用 compose run 起一次性容器，避免和常驻的在线抓包进程抢同一份 eve.json 写入。
+ifeq ($(strip $(FILE)),)
+replay:
+	@echo "[replay] 用法：make replay FILE=sample.pcap（文件需先放在 data/ 下）"
+	@exit 1
+else
+replay:
+	@echo "[replay] 回放 data/$(PCAP) → out/eve.json"
+	docker compose run --rm suricata -r /data/$(PCAP) -l /var/log/suricata -c /etc/suricata/suricata.yaml
+endif
+
+# 评测脚本 M9 落地；现在调用会直接报文件不存在，属于预期，不要用假数据糊过去
+validate:
+	@echo "[validate] 调用 validation/run_validation.py（M9 实现）"
+	$(PYTHON) validation/run_validation.py
+
+clean:
+	docker compose down -v

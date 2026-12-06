@@ -1,0 +1,4 @@
+# 依赖版本全部锁定：F6 要求"删掉 volume 重跑能复现"，浮动版本做不到。
+# 升级时先改这里，再跑 backend/tests 与 make validate，别直接 pip install 最新版。
+fastapi==0.115.6
+uvicorn==0.32.1

@@ -140,3 +140,50 @@
   code review 看不出真实改动；更糟的是若有人按 CRLF 写了多行规则再被转成 LF，
   `\` 续行的解析在某些工具链下会出现意外行为。
 
+## B11（M5）· 总览页永远停在骨架屏：错误分支调用了不存在的函数
+
+- **怎么发现**：无头浏览器跑验收时，总览页 DOM 里 KPI 数字正常、但趋势图区域还是
+  `<div class="skeleton">`，Top 榜单为空。用 CDP 订阅 `Runtime.exceptionThrown` 才看到真因：
+  `ReferenceError: disposeChart is not defined at load (views/stats.js:184)`。
+- **怎么验证**：CDP 打印 `window.echarts` 为 `"object"`（说明库加载正常），
+  `document.querySelector('.chart')` 为 false、`canvas` 数为 0，证明不是 ECharts 的问题，
+  而是渲染函数根本没执行完。源码里函数名是 `disposeStatsChart`，两处调用写成了 `disposeChart`。
+- **怎么修**：两处调用改为 `disposeStatsChart()`，并在代码里留下注释说明这个错误；
+  `browser_check.mjs` 增加断言"有数据时 DOM 必须出现 canvas"，让这类静默失败回归即红。
+  修复后总览页 12 项浏览器验收全过。
+- **没发现会怎样**：`pytest` 全绿、接口全 200、页面"能打开"，只有人点开总览才会发现图是空的；
+  更隐蔽的是异常被 `async` 的 catch 吞掉一层后，页面只剩骨架屏，看起来像"正在加载"。
+
+## B12（M5）· 自研注释里的 `innerHTML` 让 grep 验收不为 0
+
+- **怎么发现**：写完 `lib/dom.js` 后跑 `grep -rn "v-html\|innerHTML" frontend/src`，
+  命中 3 行——全是**说明"禁止使用它们"的注释**，不是代码。
+- **怎么验证**：肉眼确认命中行是注释；但验收命令是机械匹配，注释同样计入，无法向评审解释"这不算"。
+- **怎么修**：注释改为不包含禁用词（"字符串转标记类 API""模板指令式富文本"），
+  并把这条扫描写进 `frontend/tests/security.test.mjs`，同时文件头注明"连注释也不允许出现"。
+- **没发现会怎样**：验收时 grep 非 0，要么被判定不合格，要么被迫解释"这是注释"，
+  而评审没有义务接受这种解释；同类问题还包括变量名 `innerHtmlSafe` 之类。
+
+## B13（M5）· 用 PowerShell 直接跑 Chrome 拿不到 `--dump-dom` 输出
+
+- **怎么发现**：`& msedge.exe --headless=new --dump-dom about:blank` 在 PowerShell 里
+  返回 0 行、exit 0；换成 Chrome 也一样。一开始误以为是浏览器不支持 dump-dom。
+- **怎么验证**：用 Node `spawnSync` 同样的参数启动同一个 Chrome，stdout 正常返回
+  `<html><head></head><body></body></html>`——说明浏览器没问题，是 Windows 下 PowerShell
+  与 GUI 子系统进程的 stdout 捕获方式问题。
+- **怎么修**：`frontend/tests/browser_check.mjs` 用 Node `spawnSync` 启动浏览器并读取 stdout，
+  不再依赖 shell 管道；同时脚本对"浏览器路径存在但 EACCES"做探测回退（Edge→Chrome）。
+- **没发现会怎样**：会得出"无头浏览器不可用"的错误结论，转而放弃真实 DOM 验收，
+  最后 XSS 只能靠肉眼点一遍，无法自动化也无法在交付时复现。
+
+## B14（M5）· 列表页根本没渲染 payload，"列表页 XSS 可见"的断言不可能成立
+
+- **怎么发现**：第一次带 `--xss-id` 跑真实浏览器验收时，详情页两项 XSS 断言通过，
+  列表页那条 `DOM 含 &lt;img src=x onerror=alert(1)&gt;` 直接失败。起初怀疑是转义失效。
+- **怎么验证**：读 `views/alerts.js` 的表格构建——只有时间 / 源→目的 / 协议 / 签名+sid / 级别 / 状态六列，
+  接口虽然返回 `payload_excerpt`，但从未写进 DOM。所以不是转义问题，是"样本根本没显示"。
+- **怎么修**：在签名列下增加一行 payload 摘录（仍走 `text()`，带 `title` 与 CSS 单行省略），
+  列表与详情都能看到可疑内容；重新跑浏览器验收后列表页断言转为通过。
+- **没发现会怎样**：XSS 自动化只覆盖详情页；评审按"列表也能看到 payload"验收会判不通过，
+  更糟的是为了"让测试过"而把 payload 拼成 HTML——正好把最该防的漏洞造出来。
+

@@ -31,3 +31,49 @@
    M11 需评估是否改为"受限写入 + 审计"。
 3. **`status` 无写路径**：前端若展示"处置"按钮会失败，M10 补接口时同步补并发与审计。
 4. **统计无缓存**：数据量到百万级时 `/api/stats` 会明显变慢，M10 再评估预聚合表。
+
+---
+
+# M5（Web 界面）审查
+
+审查对象：`frontend/src/**`、`frontend/vendor/**`、`frontend/tests/**`、
+`backend/app/main.py`、`backend/app/settings.py`、`docker-compose.yml`、`README.md`。
+
+## 安全
+
+| # | 检查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | 接口字段插入 DOM 是否转义 | ✅ | 全项目只用 `lib/dom.js` 的 `el/text`，`text()` 走 `createTextNode`，`clear()` 走 `replaceChildren` |
+| 2 | 禁用 API 静态扫描 | ✅ 0 | `grep -rn "v-html\|innerHTML\|document.write\|insertAdjacentHTML" frontend/src` → 0；`security.test.mjs` 自动断言（含 `eval(` / `new Function`） |
+| 3 | XSS 真浏览器验证 | ✅ | payload `<img src=x onerror=alert(1)>` 在列表/详情页均显示为字面文本，DOM 中 `<img` 数为 0 |
+| 4 | 原始 JSON / 规则原文渲染 | ✅ | `stringifyJson()` 后写入 `<pre>` 的 `textContent`，不是拼接 HTML |
+| 5 | ECharts 是否引入 HTML 通道 | ✅ | 只用官方配置项，未写返回 HTML 字符串的 formatter；库内部实现隔离在 `src/` 之外 |
+| 6 | 外网依赖 | ✅ | `index.html` 无 CDN 引用（仅有 SVG 命名空间），离线可渲染 |
+| 7 | 第三方库可审计 | ✅ | `vendor/README.md` 记录版本 5.5.1、来源、Apache-2.0、sha256，附复核命令 |
+| 8 | 静态目录穿越 | ✅ | `StaticFiles` 只暴露指定目录；`/static`、`/vendor` 挂载；页面路由走 hash，无服务端路径拼接 |
+| 9 | 操作人输入 | ✅ | 前端只 trim 后放 `X-Operator`，后端再做字符过滤与长度截断（M4 已测） |
+| 10 | 接口错误不泄露堆栈 | ✅ | 前端只展示后端 `detail` 或固定文案；500/503 不把原始堆栈写进页面 |
+
+## 行为与数据
+
+| # | 检查项 | 结论 | 证据 |
+|---|---|---|---|
+| 11 | 列表默认时间倒序 | ✅ | `state.sort=ts_epoch, order=desc` 默认值，URL 不写默认值保持短链 |
+| 12 | 过滤真实生效 | ✅ | 浏览器验收：`severity=2` 行数 = 接口总数，且无高级别标签 |
+| 13 | 排序真实生效 | ✅ | 页面目的端顺序与 `/api/alerts?sort=dest_port&order=asc` 逐条相同 |
+| 14 | 分页真实生效 | ✅ | 第 1 页 / 第 2 页内容不同；`page=99999` 显示空态 |
+| 15 | 未处理高亮 | ✅ | `row-new` + "未处理"徽标（不只靠颜色，同时有文字） |
+| 16 | 详情可读 | ✅ | 规则原文（含 sid/rev/启停状态）、原始 eve JSON、关联 flow、payload 摘录 |
+| 17 | 规则启停回显 | ✅ | 接口切换后页面状态点由 on→off，脚本结束自动恢复，不污染仓库文件 |
+| 18 | 请求竞态 | ✅ | `AbortController` 取消上一笔；过滤输入 350ms 防抖 |
+| 19 | 图表资源释放 | ✅ | 离开总览页调用 `disposeStatsChart()`；重复渲染先销毁旧实例 |
+| 20 | 空态/错误态可区分 | ✅ | 空态"没有告警"与错误卡片"查询失败 + 重试"文案不同 |
+| 21 | 页面直达/刷新 | ✅ | hash 路由，刷新 `/`、`/#/alerts/12` 均正常 |
+| 22 | 列表 payload 摘录 | ✅ | 签名列下单行省略展示 `payload_excerpt`（后端截 120 字符），仍走 `text()`；XSS 实测在列表页成立 |
+
+## 遗留风险
+
+1. **未鉴权**：任何人都能通过界面启停规则（M11 补 token/角色）。
+2. **前后端同容器**：后端镜像重建会连带重启静态资源服务；静态目录只读挂载，改前端刷新即可。
+3. **前端无状态写**：处置状态恒为 `new`，界面只能看不能改（M10）。
+4. **浏览器验收依赖本机浏览器**：CI 无浏览器时脚本以退出码 2 跳过，需要人工确认，不等价于通过。

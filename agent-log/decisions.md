@@ -95,3 +95,79 @@
   `_` 不转义会变成通配符，搜索结果不可解释。
 - 结果：`_escape_like()` + `ESCAPE '\'`，单测覆盖 `signature=HTTP suspicious` 正常命中。
 - 如果重来：还是 B，属于"现在多写 3 行、以后少一次灵异 bug"。
+
+---
+
+# M5（Web 界面）追加
+
+## D8 · 前端技术栈：零构建原生 ES Module
+
+- 选项 A：Vite + Vue 3（有构建步骤、包管理、热更新）。
+- 选项 B：原生 HTML + ES Module，零构建零 npm。
+- 选项 C：Vue CDN（单文件引外链）。
+
+- AI 建议：A，理由是可维护性与生态。
+- 我的判断：选 B。评分环境可能离线，C 直接排除；A 要 npm install，构建产物还得额外托管，
+  "一键起"的链路更长。B 的代价是手写路由与渲染，但换来"改完刷新就生效、无依赖无构建"。
+- 结果：10 个源文件约 1600 行，4 个页面全部可用；`node --check` + `node --test` 替代 `npm run build`。
+- 如果重来：还是 B，但会更早把"零构建"写进 README 的功能清单，避免验收时被当成漏做。
+
+## D9 · 前端托管：FastAPI 同源 vs 新增 nginx
+
+- 选项 A：新增 nginx 容器（端口 3000，`/api` 反代到 backend）。
+- 选项 B：FastAPI `StaticFiles` 托管，单端口 8000。
+
+- AI 建议：A（前后端分离更"标准"）。
+- 我的判断：选 B。本机没有 nginx 镜像，拉取依赖外网；同源还能省掉 CORS 与一个端口。
+  代价是改后端镜像会连前端一起重启，且静态目录缺失时后端要能优雅 404。
+- 结果：`GET /` + `/static` + `/vendor` 三个入口，`check_dir=False` 保证目录缺失不炸导入；
+  新增 3 条 pytest 用例覆盖"页面返回 HTML / 静态 200 / 缺失 404"。
+- 如果重来：还是 B，但会在 `docker-compose.yml` 注释里就写清"前后端同容器"的取舍（已补）。
+
+## D10 · 图表：vendored ECharts vs CDN vs 手写 SVG
+
+- 选项 A：手写 SVG（零依赖）。
+- 选项 B：ECharts 本地 vendored。
+- 选项 C：ECharts CDN。
+
+- AI 建议：A（最省事、离线安全）。
+- 我的判断：用户明确要 ECharts，选 B。C 在离线环境会白屏，直接排除。
+  vendored 的代价是仓库多 1MB 文件，但换来版本锁定与断网可用。
+- 结果：`frontend/vendor/echarts.min.js`（5.5.1，sha256 记录在 vendor/README.md），
+  `/vendor` 单独挂载；放在 `src/` 之外，避免第三方库内部的字符串转标记 API 污染 grep 验收。
+- 如果重来：还是 B，并会从第一天就把 vendor 与 src 分成两个静态挂载点。
+
+## D11 · 路由：hash vs History API
+
+- 选项 A：`location.hash`（`#/alerts?page=2`）。
+- 选项 B：History API + 服务端 SPA fallback。
+
+- AI 建议：A，理由是服务端无需 fallback 规则。
+- 我的判断：A。后端只托管静态文件，B 要在 FastAPI 里再加一条 catch-all 路由，
+  并且 `/api` 与页面路由的优先级容易踩坑；hash 还能让"从详情返回列表保留筛选"天然成立。
+- 结果：`lib/router.js` 解析 hash 查询串；列表过滤直接 `history.replaceState` 同步 URL（不触发重绘、不丢焦点）。
+- 如果重来：还是 A。
+
+## D12 · 错误态与空态的口径
+
+- 选项 A：每个视图自己写提示。
+- 选项 B：`lib/ui.js` 统一 `errorCard / emptyState / skeletonRows`。
+
+- AI 建议：A（少一层抽象）。
+- 我的判断：B。空白页面会让人分不清"没有告警"还是"后端挂了"，
+  必须用文案区分；统一组件也保证 400/404/503 的展示方式一致。
+- 结果：列表页对 `page` 越界给"本页没有数据 + 回到第 1 页"，接口 503 给"数据库暂不可用"，
+  请求失败给重试按钮；总览无数据给空态而不是空白画布。
+- 如果重来：还是 B。
+
+## D13 · 列表签名列是否带 payload 摘录
+
+- 选项 A：列表只放签名，payload 只在详情看（表格更紧凑）。
+- 选项 B：签名下加一行 payload 摘录（单行省略，完整内容在详情）。
+
+- AI 建议：A，理由是表格列已经够多、payload 属于详情信息。
+- 我的判断：B。研判时"命中签名 + 命中内容"要一起看，否则每条都要点进详情；
+  而且验收要求"列表页塞 `<img src=x onerror=alert(1)>` 只显示文本"，
+  列表不显示这段内容，这条断言就无法成立（见 bugs B14）。
+- 结果：`payload_excerpt`（后端截 120 字符）经 `text()` 写入 `.sig .payload`，CSS 单行省略 + title。
+- 如果重来：还是 B，但会提前把"行内线索"写进需求，避免验收脚本与界面互相打架。

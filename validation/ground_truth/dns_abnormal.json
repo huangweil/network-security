@@ -1,0 +1,28 @@
+{
+  "pcap": "dns_abnormal.pcap",
+  "scenario": "dns_long_label",
+  "benign": false,
+  "description": "10.0.0.66 向 10.0.0.5:53 发 700 条 DNS 查询：前 600 条首标签为 48 字符（a1b2c3...e3f4.exfil.example.com），后 100 条为正常域名（example.com 等 6 个）。期望 1000005 逐条命中 600 条超长标签查询，对 100 条正常查询 0 告警。",
+  "expected_alerts": [
+    {
+      "sid": 1000005,
+      "msg": "LOCAL DNS query with long leading label (possible tunnel)",
+      "src_ip": "10.0.0.66",
+      "dst_ip": "10.0.0.5",
+      "dst_port_range": [53, 53],
+      "proto": "UDP",
+      "window": {
+        "start": "2026-01-01T11:20:00Z",
+        "end": "2026-01-01T11:25:00Z"
+      },
+      "min_count": 600
+    }
+  ],
+  "notes": "窗口 = 首条长标签查询（11:20:00.000）到末条长标签查询（11:24:59.500）+0.5s 余量，正好只包住 600 条恶意查询（0.5 秒一条，共 299.5 秒）。刻意把 100 条正常查询排除在窗口外：它们从 11:25:00.000 开始到 11:25:49.500，若窗口横跨到 11:25:49 就等于'整段 pcap 都算'，无法区分'规则只抓长标签'还是'规则见 DNS 就报'。1000005 无 threshold、逐查询告警，条数 = 恶意查询数，min_count=600 是精确值。",
+  "known_limitations": [
+    "条数上界同为 600：超过 600 说明对 100 条正常域名（example.com / www.example.com / mail.example.com / api.example.com / cdn.example.com / static.example.com）也告警，计为误报。",
+    "规则只看 DNS 查询的首标签长度（^[a-z0-9]{40,}\\.），不校验响应内容；本样本的应答包不会产生告警，也不应被当作漏报。",
+    "已知漏报：DoH/DoT（DNS 走 443 加密）、把数据拆到多级子域（每段 <40）、首标签 39 字符的边界情况、首标签含 -/_/大写字母。",
+    "本样本的长标签固定为同一个字符串（a1b2c3d4...e3f4），只覆盖'超长首标签'这一特征，不覆盖隧道内容的随机性。"
+  ]
+}

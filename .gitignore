@@ -49,6 +49,8 @@ rules/.rules-*.tmp
 # 引擎输出与本地数据库（生成物，可重跑得到，不入库）
 out/*
 !out/.gitkeep
+# 评测用的临时库目录（report.json / report.md 入库，库文件不入库）
+validation/.tmp/
 *.db
 *.db-journal
 # WAL 模式的附属文件（采集器与 API 共享库时会产生）

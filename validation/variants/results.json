@@ -1,0 +1,239 @@
+{
+  "generated_at": "2026-12-07T10:14:21+00:00",
+  "tool": "validation/run_mutation.py",
+  "rules_file": "rules/local.rules",
+  "variants": [
+    {
+      "id": "V1",
+      "pcap": "scan_highports.pcap",
+      "scenario": "SYN 扫描",
+      "change": "目的端口 1–1500 → 1025–2524（仍是 1500 个端口，间隔仍 2ms）",
+      "target_sid": 1000001,
+      "predicted_detected": false,
+      "predicted_count": 0,
+      "actual_count": 0,
+      "actual_detected": false,
+      "consistent": true,
+      "predicted_reason": "1000001 目的端口限定 1:1024，高端口不匹配；1000002 源限 $EXTERNAL_NET，本变种源是内网 10.0.0.66",
+      "note": "",
+      "alerts_by_sid": {},
+      "first_alert_by_sid": {},
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 1.296,
+        "error_lines": 0,
+        "error_samples": []
+      },
+      "packets": 1500
+    },
+    {
+      "id": "V2",
+      "pcap": "scan_slow.pcap",
+      "scenario": "SYN 扫描",
+      "change": "间隔 2ms → 1000ms（1500 个端口 ≈ 25 分钟，端口仍 1–1500）",
+      "target_sid": 1000001,
+      "predicted_detected": false,
+      "predicted_count": 0,
+      "actual_count": 0,
+      "actual_detected": false,
+      "consistent": true,
+      "predicted_reason": "1000001 要求同源 10 秒内 ≥50 个 SYN，1 秒一个只有约 10 个；风险：threshold 计数压缩可能偶发 1–2 条（B17）",
+      "note": "",
+      "alerts_by_sid": {},
+      "first_alert_by_sid": {},
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 1.281,
+        "error_lines": 0,
+        "error_samples": []
+      },
+      "packets": 1500
+    },
+    {
+      "id": "V3",
+      "pcap": "sqli_encoded.pcap",
+      "scenario": "HTTP SQLi",
+      "change": "150 条 URI 全编码：%2527 双重编码 / 关键字 %55%4E%49%4F%4E / 拆词 UN%2F**%2FION",
+      "target_sid": 1000003,
+      "predicted_detected": false,
+      "predicted_count": 0,
+      "actual_count": 100,
+      "actual_detected": true,
+      "consistent": false,
+      "predicted_reason": "1000003 的 pcre 只匹配明文 union/select、'/%27、/**/，规则不做解码与规范化",
+      "note": "",
+      "alerts_by_sid": {
+        "1000003": 100
+      },
+      "first_alert_by_sid": {
+        "1000003": "2026-01-01T11:15:07.005000+0000"
+      },
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 1.062,
+        "error_lines": 0,
+        "error_samples": []
+      },
+      "packets": 1050
+    },
+    {
+      "id": "V4",
+      "pcap": "sqli_case.pcap",
+      "scenario": "HTTP SQLi",
+      "change": "150 条 URI 大小写混写 + 分隔符 + / %20 / /**/（关键字保持明文）",
+      "target_sid": 1000003,
+      "predicted_detected": true,
+      "predicted_count": 150,
+      "actual_count": 150,
+      "actual_detected": true,
+      "consistent": true,
+      "predicted_reason": "1000003 的 pcre 带 /i 且分隔符分支显式覆盖 \\s/+/%20//**/，形态变化不影响命中",
+      "note": "",
+      "alerts_by_sid": {
+        "1000003": 150
+      },
+      "first_alert_by_sid": {
+        "1000003": "2026-01-01T11:15:11.005000+0000"
+      },
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 1.062,
+        "error_lines": 0,
+        "error_samples": []
+      },
+      "packets": 1050
+    }
+  ],
+  "v3_breakdown": [
+    {
+      "id": "V3a",
+      "pcap": "sqli_v3_double_encoded.pcap",
+      "payload": "1%2527%2520OR%2520%25271%2527%253D%25271",
+      "label": "双重编码 %2527%2520OR…",
+      "requests": 50,
+      "target_sid": 1000003,
+      "actual_count": 50,
+      "alerts_by_sid": {
+        "1000003": 50
+      },
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 1.016,
+        "error_lines": 0,
+        "error_samples": []
+      }
+    },
+    {
+      "id": "V3b",
+      "pcap": "sqli_v3_char_encoded.pcap",
+      "payload": "1%20%55%4E%49%4F%4E%20%53%45%4C%45%43%54%20username",
+      "label": "关键字逐字符编码 %55%4E%49%4F%4E…",
+      "requests": 50,
+      "target_sid": 1000003,
+      "actual_count": 50,
+      "alerts_by_sid": {
+        "1000003": 50
+      },
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 0.938,
+        "error_lines": 0,
+        "error_samples": []
+      }
+    },
+    {
+      "id": "V3c",
+      "pcap": "sqli_v3_split_word.pcap",
+      "payload": "1%20UN%2F**%2FION%20SEL%2F**%2FECT%20NULL",
+      "label": "关键字拆词 UN%2F**%2FION…",
+      "requests": 50,
+      "target_sid": 1000003,
+      "actual_count": 0,
+      "alerts_by_sid": {},
+      "replay": {
+        "exit_code": 0,
+        "wall_seconds": 0.985,
+        "error_lines": 0,
+        "error_samples": []
+      }
+    }
+  ],
+  "v2_repeat": {
+    "runs": [
+      {
+        "run": 1,
+        "count_1000001": 4,
+        "first_alert": "2026-01-01T10:03:40.000000+0000",
+        "replay": {
+          "exit_code": 0,
+          "wall_seconds": 1.203,
+          "error_lines": 0,
+          "error_samples": []
+        }
+      },
+      {
+        "run": 2,
+        "count_1000001": 0,
+        "first_alert": null,
+        "replay": {
+          "exit_code": 0,
+          "wall_seconds": 1.25,
+          "error_lines": 0,
+          "error_samples": []
+        }
+      },
+      {
+        "run": 3,
+        "count_1000001": 1,
+        "first_alert": "2026-01-01T10:16:36.000000+0000",
+        "replay": {
+          "exit_code": 0,
+          "wall_seconds": 1.281,
+          "error_lines": 0,
+          "error_samples": []
+        }
+      },
+      {
+        "run": 4,
+        "count_1000001": 3,
+        "first_alert": "2026-01-01T10:07:26.000000+0000",
+        "replay": {
+          "exit_code": 0,
+          "wall_seconds": 1.234,
+          "error_lines": 0,
+          "error_samples": []
+        }
+      },
+      {
+        "run": 5,
+        "count_1000001": 0,
+        "first_alert": null,
+        "replay": {
+          "exit_code": 0,
+          "wall_seconds": 1.234,
+          "error_lines": 0,
+          "error_samples": []
+        }
+      },
+      {
+        "run": 6,
+        "count_1000001": 0,
+        "first_alert": null,
+        "replay": {
+          "exit_code": 0,
+          "wall_seconds": 1.25,
+          "error_lines": 0,
+          "error_samples": []
+        }
+      }
+    ],
+    "distribution": [
+      4,
+      0,
+      1,
+      3,
+      0,
+      0
+    ]
+  }
+}

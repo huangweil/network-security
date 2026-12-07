@@ -52,6 +52,8 @@ pcap / 在线网卡
   时间窗 / min_count / max_count，负样本 `expected_alerts` 为空
 - [x] 评测（M9）：`make validate` 一条命令完成「回放 → 采集 → 比对 → 写报告」，
   产出 `validation/report.json` 与 `validation/report.md`（每场景 P/R/F1、总体指标、误报明细、时延、去重率）
+- [x] 变异测试（M10 起步）：4 个变种（扫描改端口段/改间隔，SQLi 改编码/改大小写），
+  预判写在 `validation/predictions.md`，实测与结论见 `docs/自验报告.md` 的 M10 小节
 - [ ] 告警聚合/处置流转/事件串联/登录鉴权（M10–M12）——未做
 
 ## 自研规则与场景样本（M6 规则 / M7 样本）
@@ -105,6 +107,16 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 
 已知口径限制（如实写，不粉饰）：1000002 无样本故不参与指标；无告警聚合；采集器在宿主机以同一份
 `backend/app` 代码运行、写独立库 `validation/.tmp/td_eval.db`，不碰线上 `td.db`。
+
+变异测试（M10 起步）：
+
+```bash
+.venv/Scripts/python.exe validation/run_mutation.py    # 生成 4 个变种 → 回放 → 对比预判
+```
+
+结果：4 个变种中 3 个与预判一致；SQLi 全编码的预判错了（实测 100/150 命中），
+根因是 `http.uri` 会做一次百分号解码——"编码"不是绕过手段，"关键字拆词"才是。
+详见 `validation/predictions.md` 与 `docs/自验报告.md` 的 M10 小节。
 
 ## Web 界面说明（M5）
 

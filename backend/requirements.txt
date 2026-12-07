@@ -1,4 +1,11 @@
 # 依赖版本全部锁定：F6 要求"删掉 volume 重跑能复现"，浮动版本做不到。
 # 升级时先改这里，再跑 backend/tests 与 make validate，别直接 pip install 最新版。
-fastapi==0.115.6
+# 2026-12-07 安全审查：fastapi 0.115.6 锁定的 starlette 0.41.3 有 14 条 PYSEC 通告
+# （含 PYSEC-2026-249，修复版本 1.3.1），升级到支持 starlette 1.x 的版本。
+fastapi==0.162.5
 uvicorn==0.32.1
+# starlette/pydantic 是 fastapi 的传递依赖，但必须显式锁死：
+# 不锁的话宿主机与镜像会各自解析出不同版本（实测 1.7.0 vs 1.10.0），
+# "删掉 volume 重跑能复现"就不成立了。
+starlette==1.7.0
+pydantic==2.14.4

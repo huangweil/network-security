@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-07T10:02:37.749+00:00",
+  "generated_at": "2026-12-07T14:17:13.487+00:00",
   "tool": "validation/run_validation.py",
   "environment": {
     "docker": "Docker Compose version v5.8.1",
@@ -7,8 +7,8 @@
     "rule_states": {
       "1000001": {
         "enabled": true,
-        "operator": "browser-check",
-        "updated_at": "2026-12-06T13:44:21.390926+00:00"
+        "operator": "anonymous",
+        "updated_at": "2026-12-07T10:19:38.931362+00:00"
       },
       "1000003": {
         "enabled": true,
@@ -24,25 +24,25 @@
     "scenarios_fail": 0,
     "expectations_total": 9,
     "expectations_hit": 9,
-    "tp_alerts": 781,
+    "tp_alerts": 779,
     "fp_alerts": 0,
     "fn_expectations": 0,
     "recall_expectation": 1.0,
     "recall_alert": 1.0,
     "precision": 1.0,
     "f1": 1.0,
-    "raw_alerts": 781,
-    "inserted_alerts": 781,
+    "raw_alerts": 779,
+    "inserted_alerts": 779,
     "dedup_rate": 0.0,
     "latency_pkg_to_ingest_ms": {
-      "n": 781,
-      "mean": 29371256074.0,
-      "max": 29376155077.0
+      "n": 779,
+      "mean": 29386515141.9,
+      "max": 29391430732.0
     },
     "latency_replay_to_ingest_ms": {
-      "n": 781,
-      "mean": 1555.7,
-      "max": 1671.4
+      "n": 779,
+      "mean": 1525.9,
+      "max": 1614.5
     },
     "repeats_as_fp": true
   },
@@ -54,7 +54,7 @@
       "description": "正常基线：20 台内网主机（10.0.0.10-10.0.0.29）对 10.0.0.5 产生 HTTP 120 会话 + DNS 200 次 + TLS 1.2 握手 60 次（1660 包，13:30:00.000 ~ 13:31:59.401）。期望 0 条告警；任何 sid 的任何一条告警都计为误报。",
       "replay": {
         "exit_code": 0,
-        "wall_seconds": 1.203,
+        "wall_seconds": 1.141,
         "error_lines": 0,
         "error_samples": []
       },
@@ -107,7 +107,7 @@
       "description": "10.0.0.66 对 10.0.0.5:22 发起 160 次 SSH 连接尝试，严格 25 秒一次（1120 包，10:05:00.000 ~ 11:11:15.006，约 66 分钟）。期望 1000004（5 次 / 300 秒，track by_src）在整段攻击期内反复告警。",
       "replay": {
         "exit_code": 0,
-        "wall_seconds": 1.078,
+        "wall_seconds": 0.969,
         "error_lines": 0,
         "error_samples": []
       },
@@ -115,14 +115,14 @@
         "exit_code": 0,
         "stdout_tail": [],
         "stderr_tail": [],
-        "raw_alerts": 12,
-        "inserted_alerts": 12,
+        "raw_alerts": 10,
+        "inserted_alerts": 10,
         "dedup_removed": 0,
         "dedup_rate": 0.0,
         "bad_lines": 0
       },
       "expectation_count": 1,
-      "tp": 12,
+      "tp": 10,
       "fp": 0,
       "fn": 0,
       "fp_unmatched": 0,
@@ -132,14 +132,14 @@
       "precision": 1.0,
       "f1": 1.0,
       "latency_pkg_to_ingest_ms": {
-        "n": 12,
-        "mean": 29374063252.3,
-        "max": 29375748669.0
+        "n": 10,
+        "mean": 29389284190.0,
+        "max": 29391024190.0
       },
       "latency_replay_to_ingest_ms": {
-        "n": 12,
-        "mean": 1188.5,
-        "max": 1188.5
+        "n": 10,
+        "mean": 1068.4,
+        "max": 1068.4
       },
       "expectations": [
         {
@@ -158,7 +158,7 @@
           },
           "min_count": 10,
           "max_count": 14,
-          "matched_count": 12,
+          "matched_count": 10,
           "hit": true,
           "shortfall": 0,
           "repeat_alerts": 0
@@ -181,7 +181,7 @@
       "description": "10.0.0.66 每 30 秒向 10.0.0.5:4444 发一次 16 字节心跳，共 200 跳、每跳完整建立 TCP 连接（1200 包，11:30:00.000 ~ 13:09:30.005，约 100 分钟）。期望 1000006（4444 端口 + dsize 1-64 + 4 次/300 秒）在整段心跳期内反复告警。",
       "replay": {
         "exit_code": 0,
-        "wall_seconds": 1.016,
+        "wall_seconds": 1.047,
         "error_lines": 0,
         "error_samples": []
       },
@@ -207,13 +207,13 @@
       "f1": 1.0,
       "latency_pkg_to_ingest_ms": {
         "n": 18,
-        "mean": 29368272222.7,
-        "max": 29370630556.0
+        "mean": 29383177770.7,
+        "max": 29385966104.0
       },
       "latency_replay_to_ingest_ms": {
         "n": 18,
-        "mean": 1120.4,
-        "max": 1120.4
+        "mean": 1160.0,
+        "max": 1160.0
       },
       "expectations": [
         {
@@ -256,7 +256,7 @@
       "description": "10.0.0.66 向 10.0.0.5:53 发 700 条 DNS 查询：前 600 条首标签为 48 字符（a1b2c3...e3f4.exfil.example.com），后 100 条为正常域名（example.com 等 6 个）。期望 1000005 逐条命中 600 条超长标签查询，对 100 条正常查询 0 告警。",
       "replay": {
         "exit_code": 0,
-        "wall_seconds": 1.484,
+        "wall_seconds": 1.437,
         "error_lines": 0,
         "error_samples": []
       },
@@ -282,13 +282,13 @@
       "f1": 1.0,
       "latency_pkg_to_ingest_ms": {
         "n": 600,
-        "mean": 29371203248.0,
-        "max": 29371352998.0
+        "mean": 29386478712.0,
+        "max": 29386628462.0
       },
       "latency_replay_to_ingest_ms": {
         "n": 600,
-        "mean": 1671.4,
-        "max": 1671.4
+        "mean": 1614.5,
+        "max": 1614.5
       },
       "expectations": [
         {
@@ -330,7 +330,7 @@
       "description": "10.0.0.66 以 2ms 间隔对 10.0.0.5 的 1-1500 端口逐个发 SYN（1500 包，10:00:00.000 ~ 10:00:02.998）。期望 1000001（50 次 SYN / 10 秒，threshold type both）在扫描窗口内告警恰好 1 次。",
       "replay": {
         "exit_code": 0,
-        "wall_seconds": 1.203,
+        "wall_seconds": 1.328,
         "error_lines": 0,
         "error_samples": []
       },
@@ -356,13 +356,13 @@
       "f1": 1.0,
       "latency_pkg_to_ingest_ms": {
         "n": 1,
-        "mean": 29376155077.0,
-        "max": 29376155077.0
+        "mean": 29391430732.0,
+        "max": 29391430732.0
       },
       "latency_replay_to_ingest_ms": {
         "n": 1,
-        "mean": 1362.4,
-        "max": 1362.4
+        "mean": 1489.6,
+        "max": 1489.6
       },
       "expectations": [
         {
@@ -403,7 +403,7 @@
       "description": "5 台主机（10.0.0.66-10.0.0.70）对 10.0.0.5:80 轮转发起 180 条 HTTP 请求：每源 36 条，其中 30 条为 SQLi URI 变体（大小写、%27、+、%20、/**/、SLEEP、information_schema），6 条为正常搜索（union+station / laptop+stand / stationery+set）。期望 1000003 逐条命中 150 条恶意请求、对 30 条正常搜索 0 告警。",
       "replay": {
         "exit_code": 0,
-        "wall_seconds": 1.063,
+        "wall_seconds": 1.11,
         "error_lines": 0,
         "error_samples": []
       },
@@ -429,13 +429,13 @@
       "f1": 1.0,
       "latency_pkg_to_ingest_ms": {
         "n": 150,
-        "mean": 29371568206.0,
-        "max": 29371657206.0
+        "mean": 29386843972.0,
+        "max": 29386932972.0
       },
       "latency_replay_to_ingest_ms": {
         "n": 150,
-        "mean": 1175.8,
-        "max": 1175.8
+        "mean": 1246.4,
+        "max": 1246.4
       },
       "expectations": [
         {

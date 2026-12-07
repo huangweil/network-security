@@ -43,7 +43,11 @@ CREATE TABLE IF NOT EXISTS events (
     -- 否则一次 NULL 就会让整批写入失败（见 write_batch 的 _COLUMN_DEFAULTS）。
     status       TEXT    NOT NULL DEFAULT 'new',  -- new / confirmed / false_positive / ignored
     updated_at   TEXT,                     -- 最近一次状态变更时间（UTC ISO8601），未处置为 NULL
-    operator     TEXT                      -- 操作人（X-Operator 头，缺省 anonymous）
+    operator     TEXT,                     -- 操作人（X-Operator 头，缺省 anonymous）
+    -- 入库墙钟（UTC ISO8601，采集器按批次打点，同批行共享同一时刻）。
+    -- 为什么需要：M9 要算"告警时延 = 入库时间 - 报文时间"，没有入库时间就只能拿
+    -- 文件 mtime 猜，属于伪造指标。放在写库最后一刻打点，parser 不参与（它只管 eve.json）。
+    received_at  TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_ts         ON events (ts_epoch);
@@ -86,6 +90,8 @@ COLUMNS: tuple[str, ...] = (
     "status",
     "updated_at",
     "operator",
+    # 入库墙钟：与状态列一样放在末尾，位置取值不受中间插列影响
+    "received_at",
 )
 
 # 写入侧兜底默认值：parser 只负责"从 eve.json 里能取到什么"，不负责状态字段。
@@ -161,6 +167,9 @@ def migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE events ADD COLUMN updated_at TEXT")
     if "operator" not in existing:
         conn.execute("ALTER TABLE events ADD COLUMN operator TEXT")
+    if "received_at" not in existing:
+        # 老库补列：历史行保持 NULL（当年没有打点，不回填假时间）
+        conn.execute("ALTER TABLE events ADD COLUMN received_at TEXT")
     # 索引必须在补列之后建：老库缺 status 列时，先建索引会报 no such column
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_events_status_ts ON events (status, ts_epoch)"
@@ -183,15 +192,20 @@ def read_state(conn: sqlite3.Connection, shard: str) -> tuple[int, int]:
     return int(row[0]), int(row[1])
 
 
-def _row_values(row: dict) -> tuple:
+def _row_values(row: dict, received_at: str | None = None) -> tuple:
     """把一行业务 dict 转成与 COLUMNS 同序的值元组。
 
     为什么不在 parser 里补 status：parser 的职责是"从 eve.json 解出能解出的字段"，
     状态字段根本不是引擎产出的概念。把兜底放在写库前的最后一刻，风险面只有这一个函数：
     缺键或显式 None 时按 _COLUMN_DEFAULTS 回落，保证 NOT NULL 列永远有合法值。
+    received_at 同理：它是"何时入库"的墙钟，由 write_batch 按批次传入，
+    parser 产出的行里即使带同名键也会被显式传入的值覆盖（以写入时刻为准）。
     """
     values = []
     for col in COLUMNS:
+        if col == "received_at":
+            values.append(received_at)
+            continue
         value = row.get(col)
         if value is None and col in _COLUMN_DEFAULTS:
             value = _COLUMN_DEFAULTS[col]
@@ -213,11 +227,17 @@ def write_batch(
     或"offset 动了行没入库"（丢行）。同事务提交把这两种错位都消灭掉。
     """
     inserted = 0
+    # 入库打点：整批共用同一时刻（executemany 在同一事务内提交，行与行之间没有可观测差异）。
+    # 用毫秒精度而不是 datetime.isoformat() 默认的微秒，避免时延统计里出现无意义的 6 位小数。
+    batch_received_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
     conn.execute("BEGIN IMMEDIATE")
     try:
         if rows:
             before = conn.total_changes
-            conn.executemany(INSERT_EVENT_SQL, [_row_values(row) for row in rows])
+            conn.executemany(
+                INSERT_EVENT_SQL,
+                [_row_values(row, batch_received_at) for row in rows],
+            )
             inserted = conn.total_changes - before
         conn.execute(
             UPSERT_STATE_SQL,

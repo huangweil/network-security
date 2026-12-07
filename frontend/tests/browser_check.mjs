@@ -100,10 +100,17 @@ function countRows(html) {
   return (html.match(/<tr class="/g) || []).length;
 }
 
-/** 提取每行目的地址（`<span class="cell-ip sub">→ 10.0.0.5:80</span>`），用于验证排序真实生效 */
-function destEndpoints(html) {
+/**
+ * 提取每行源地址（`<span class="cell-ip">10.0.0.66:40072</span>`）。
+ *
+ * 为什么不用目的地址做分页/排序断言：本项目的样本是"多源打同一个靶机"，
+ * 目的地址几乎全是 `10.0.0.5:80`，拿它比较会出现两种假结果——
+ * 分页时"两页看起来一模一样"（假失败），排序时"顺序永远相等"（假通过）。
+ * 源端口每条不同，才有区分度。
+ */
+function srcEndpoints(html) {
   const result = [];
-  const regex = /<span class="cell-ip sub">→\s*([^<]+)<\/span>/g;
+  const regex = /<span class="cell-ip">([^<]+)<\/span>/g;
   let match;
   while ((match = regex.exec(html)) !== null) result.push(match[1].trim());
   return result;
@@ -139,10 +146,11 @@ check("第 2 页行数与接口一致，且内容与第 1 页不同", () => {
   assert.equal(countRows(domPage1), page1.items.length);
   assert.equal(countRows(domPage2), page2.items.length);
   assert.ok(page2.items.length > 0, "库里的告警不足一页，无法验证跨页；请先回放更多流量");
+  // 比"集合"而不是"顺序"：真 bug 是两页出现同一批记录，顺序不同也算问题
   assert.notEqual(
-    destEndpoints(domPage2).join("|"),
-    destEndpoints(domPage1).join("|"),
-    "第 1 页与第 2 页内容不应完全相同",
+    srcEndpoints(domPage2).sort().join("|"),
+    srcEndpoints(domPage1).sort().join("|"),
+    "第 1 页与第 2 页不应出现同一批记录",
   );
 });
 
@@ -167,10 +175,11 @@ check("severity=2 过滤后行数与接口一致，且只出现中级标签", ()
 const sortedAsc = await apiJson("/api/alerts?sort=dest_port&order=asc&page_size=20");
 const domSorted = dumpDom(`${BASE}/#/alerts?sort=dest_port&order=asc&page_size=20`);
 check("sort=dest_port 升序后页面顺序与接口一致", () => {
+  // 用源端点做序列指纹：目的端点在这批样本里几乎全相同，用它比对等于没比对
   const expected = sortedAsc.items
-    .filter((item) => item.dest_port !== null)
-    .map((item) => `${item.dest_ip}:${item.dest_port}`);
-  const actual = destEndpoints(domSorted).map((text) => text.replace(/^→\s*/, ""));
+    .filter((item) => item.src_ip)
+    .map((item) => `${item.src_ip}:${item.src_port}`);
+  const actual = srcEndpoints(domSorted);
   assert.deepEqual(actual.slice(0, expected.length), expected.slice(0, actual.length));
 });
 

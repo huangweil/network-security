@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 
 import {
   SEVERITY_META,
+  bucketToMs,
   displayValue,
   endpoint,
   epochToDisplay,
@@ -21,9 +22,14 @@ import {
   formatTime,
   isUnhandled,
   severityMeta,
+  sameUtcDay,
   statusMeta,
   stringifyJson,
   timeRange,
+  trendAxisLabel,
+  trendAxisRange,
+  trendPoints,
+  trendTickInterval,
   truncate,
 } from "../src/lib/format.js";
 import {
@@ -139,4 +145,65 @@ test("路由匹配：静态段与 :param 段", () => {
   assert.equal(matchRoute(routes, "/stats").route, routes[2]);
   assert.equal(matchRoute(routes, "/nope"), null);
   assert.equal(matchRoute(routes, "/alerts/12/extra"), null);
+});
+
+test("趋势桶解析：day 按 UTC 零点、hour 带 Z，非法值返回 null", () => {
+  // day 桶没有时间部分，必须按 UTC 零点解析（不能落到本地时区，否则差 8 小时）
+  assert.equal(bucketToMs("2026-01-01"), Date.UTC(2026, 0, 1, 0, 0, 0));
+  assert.equal(bucketToMs("2026-01-01T10:00:00Z"), Date.UTC(2026, 0, 1, 10, 0, 0));
+  assert.equal(bucketToMs("not-a-date"), null);
+  assert.equal(bucketToMs(""), null);
+  assert.equal(bucketToMs(null), null);
+});
+
+test("趋势点：转成 [毫秒, 条数]，跳过解析失败的桶", () => {
+  const points = trendPoints([
+    { bucket: "2026-01-01", count: 150 },
+    { bucket: "坏数据", count: 9 },
+    { bucket: "2026-01-03", count: 0 },
+  ]);
+  assert.deepEqual(points, [
+    [Date.UTC(2026, 0, 1), 150],
+    [Date.UTC(2026, 0, 3), 0],
+  ]);
+  assert.deepEqual(trendPoints([]), []);
+});
+
+test("时间轴范围：单点时左右各一桶，多点时首桶到末桶+一桶", () => {
+  const day = 86400000;
+  const one = trendAxisRange([[Date.UTC(2026, 0, 1), 150]], "day");
+  assert.equal(one.min, Date.UTC(2026, 0, 1) - day);
+  assert.equal(one.max, Date.UTC(2026, 0, 1) + day);
+
+  const many = trendAxisRange(
+    [
+      [Date.UTC(2026, 0, 1), 1],
+      [Date.UTC(2026, 0, 5), 2],
+    ],
+    "day",
+  );
+  assert.equal(many.min, Date.UTC(2026, 0, 1));
+  assert.equal(many.max, Date.UTC(2026, 0, 5) + day);
+
+  // 空数据不编造范围
+  assert.deepEqual(trendAxisRange([], "hour"), { min: null, max: null, stepMs: 3600000 });
+});
+
+test("刻度最小间隔：按天一个桶宽，按小时半个桶宽", () => {
+  assert.equal(trendTickInterval("day"), 86400000);
+  assert.equal(trendTickInterval("hour"), 1800000);
+});
+
+test("同日判断：按 UTC 日比较，跨日与空值都返回 false", () => {
+  assert.equal(sameUtcDay(Date.UTC(2026, 0, 1, 0, 0), Date.UTC(2026, 0, 1, 23, 59)), true);
+  assert.equal(sameUtcDay(Date.UTC(2026, 0, 1, 23, 59), Date.UTC(2026, 0, 2, 0, 1)), false);
+  assert.equal(sameUtcDay(null, Date.UTC(2026, 0, 1)), false);
+  assert.equal(sameUtcDay(Date.UTC(2026, 0, 1), undefined), false);
+});
+
+test("时间轴刻度文案：口径固定 UTC，不受运行机器时区影响", () => {
+  const ms = Date.UTC(2026, 0, 1, 10, 30, 0);
+  assert.equal(trendAxisLabel(ms, "day"), "01-01");
+  assert.equal(trendAxisLabel(ms, "hour"), "01-01 10:30");
+  assert.equal(trendAxisLabel(null, "day"), "");
 });

@@ -230,6 +230,9 @@ SQLi 全编码的预判错了（实测 100/150 命中），根因是 `http.uri` 
 - **路由**：hash 路由（`#/alerts`、`#/alerts/{id}`、`#/stats`、`#/rules`），刷新与直达都正常。
 - **图表**：Apache ECharts 5.5.1 **本地 vendored** 于 `frontend/vendor/echarts.min.js`
   （来源、许可证、sha256 见 `frontend/vendor/README.md`），不走 CDN，断网可用。
+- **趋势图横轴是时间轴（`type: "time"` + `useUTC: true`）**，不是类目轴：回放样本时间固定在 2026-01-01，
+  与当前时间差近一年，类目轴会把唯一的桶画成一根没有上下文的刻度（曾按此报障，见 `agent-log/bugs.md` B27）。
+  轴范围由数据两端各留一个桶宽决定，刻度文案按 UTC 手写，同日只显示 `HH:mm`。
 - **XSS 防线**：所有接口字段一律经 `frontend/src/lib/dom.js` 的 `text()`/`createTextNode` 写入，
   `frontend/src` 内禁止字符串转标记类 API；payload 里的 `<img src=x onerror=alert(1)>`
   只会显示成文本（有浏览器自动化用例）。

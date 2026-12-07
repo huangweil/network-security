@@ -16,7 +16,12 @@ import {
   displayValue,
   epochToDisplay,
   formatNumber,
+  sameUtcDay,
   timeRange,
+  trendAxisLabel,
+  trendAxisRange,
+  trendPoints,
+  trendTickInterval,
 } from "../lib/format.js";
 import { emptyState, errorCard, setStatusMeta, skeletonRows, toast } from "../lib/ui.js";
 
@@ -76,6 +81,17 @@ function kpi(label, value, sub, accent = false) {
     el("div", { class: `value${accent ? " accent" : ""}`, text: value }),
     el("div", { class: "sub", text: sub }),
   ]);
+}
+
+/**
+ * 时间窗文案。
+ * timeRange 的 end 故意多取一天（容错时钟偏差与晚到数据），但直接显示会写成"到明天"，
+ * 读者会以为时间轴把未来也画进去了——所以显示时把落在未来的 end 收敛到"现在"。
+ */
+function windowText(range) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const end = Math.min(Number(range.end), nowSec);
+  return `${epochToDisplay(range.start)} → ${epochToDisplay(end)}`;
 }
 
 /** Top 榜单：条形宽度按占比表达，数值同时用文字给出（不只靠颜色/长度） */
@@ -166,7 +182,7 @@ export function renderStats() {
     setStatusMeta("正在统计…");
 
     const range = timeRange(state.range);
-    windowLabel.textContent = `${epochToDisplay(range.start)} → ${epochToDisplay(range.end)}`;
+    windowLabel.textContent = windowText(range);
 
     try {
       const data = await api.stats({
@@ -207,7 +223,7 @@ export function renderStats() {
       kpi("热点目的端口", topPort ? displayValue(topPort.value) : "—", topPort ? `${formatNumber(topPort.count)} 条告警` : "无数据", false),
     );
     if (signatureKinds === 0) {
-      windowLabel.textContent = `${epochToDisplay(range.start)} → ${epochToDisplay(range.end)} · 无告警`;
+      windowLabel.textContent = `${windowText(range)} · 无告警`;
     }
   }
 
@@ -236,24 +252,49 @@ export function renderStats() {
 
     ensureResizeBinding();
     chart = window.echarts.init(chartHost, null, { renderer: "canvas" });
-    const labels = trend.map((item) => String(item.bucket));
-    const counts = trend.map((item) => Number(item.count) || 0);
+    // 时间轴（不是类目轴）：点的位置按真实时间戳决定，桶宽只影响刻度密度。
+    // 之前用类目轴，样本时间固定在 2026-01-01 而当前时间晚近一年，
+    // 横轴只剩一个光杆刻度 "2026-01-01"，看不出该点在时间线上的位置——见 agent-log/bugs.md。
+    const points = trendPoints(trend);
+    if (points.length === 0) {
+      chartBody.replaceChildren(
+        errorCard("趋势数据无法解析", "后端返回的 bucket 不是可识别的时间格式，请检查 /api/stats 返回。"),
+      );
+      return;
+    }
+    const axis = trendAxisRange(points, state.bucket);
+    // 轴范围全在同一天（回放样本几乎都是）时，刻度只写 HH:mm：
+    // 否则每个刻度都带一遍 "01-01"，8–12 个刻度挤在一起全是重复日期
+    const shortLabel = state.bucket === "hour" && sameUtcDay(axis.min, axis.max);
+    const labelOf = (value) => {
+      const full = trendAxisLabel(value, state.bucket);
+      return shortLabel && full.length > 6 ? full.slice(6) : full;
+    };
     chart.setOption({
+      // 页面所有时间统一 UTC 口径，时间轴刻度也必须按 UTC 取整，否则 UTC+8 下 00:00 会显示成 08:00
+      useUTC: true,
       backgroundColor: "transparent",
       animationDuration: 420,
-      grid: { left: 52, right: 18, top: 24, bottom: 42 },
+      // right 留 40：时间轴最后一个刻度标签居中于刻度，边距太小时会被画布右边缘裁掉半截
+      grid: { left: 52, right: 40, top: 24, bottom: 42 },
       tooltip: {
         trigger: "axis",
         backgroundColor: "rgba(14,22,33,0.96)",
         borderColor: "#1E2C3A",
         textStyle: { color: "#E6F1FF", fontSize: 12 },
+        valueFormatter: (value) => formatNumber(value),
+        axisPointer: { label: { formatter: (params) => labelOf(params.value) } },
       },
       xAxis: {
-        type: "category",
-        data: labels,
-        boundaryGap: false,
+        type: "time",
+        min: axis.min,
+        max: axis.max,
+        // 显式给刻度间隔，不交给 ECharts 自动算：
+        //   自动算在窄范围上会切成每 5 分钟一个（标签压字），在宽范围上又会冒出 00:00/12:00 两个 "01-01"；
+        //   这里按"半个桶（小时）/一个桶（天）"固定，超出宽度时由 hideOverlap 抽稀。
+        interval: trendTickInterval(state.bucket),
         axisLine: { lineStyle: { color: "#1E2C3A" } },
-        axisLabel: { color: "#8FA3B8", fontSize: 11 },
+        axisLabel: { color: "#8FA3B8", fontSize: 11, hideOverlap: true, formatter: labelOf },
         axisTick: { show: false },
       },
       yAxis: {
@@ -269,7 +310,7 @@ export function renderStats() {
           smooth: true,
           symbol: "circle",
           symbolSize: 6,
-          data: counts,
+          data: points,
           lineStyle: { color: "#22D3EE", width: 2 },
           itemStyle: { color: "#22D3EE", borderColor: "#070B10", borderWidth: 1 },
           areaStyle: {

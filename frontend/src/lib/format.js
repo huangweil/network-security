@@ -137,3 +137,85 @@ export function epochToDisplay(seconds) {
   const iso = date.toISOString();
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
 }
+
+/** 趋势桶宽度（毫秒）。口径与后端 `/api/stats` 的 bucket 一致：hour=3600s，day=86400s */
+export function bucketStepMs(bucket) {
+  return bucket === "day" ? 86400000 : 3600000;
+}
+
+/**
+ * 后端返回的桶字符串 → UTC 毫秒。
+ * day 是 `2026-01-01`（没有时间部分），补成当天 00:00:00Z 再解析；
+ * 不能依赖 `new Date("2026-01-01")` 的本地时区解释，显式拼 ISO 串保证按 UTC。
+ * 解析失败返回 null，由调用方跳过该点（宁可少一个点，也不画到 1970）。
+ */
+export function bucketToMs(bucket) {
+  const text = String(bucket ?? "");
+  const value = /^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T00:00:00Z` : text;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * 趋势桶 → ECharts 时间轴数据点 `[[毫秒, 条数], ...]`。
+ *
+ * 为什么不用类目轴（这是本次修的 bug 根因）：
+ *   类目轴把每个桶等距摆放，与真实时间间隔无关。样本时间固定在 2026-01-01，
+ *   而当前时间晚将近一年，类目轴下横轴只有一个光杆刻度 "2026-01-01"，
+ *   既看不出这一天在时间线上的位置，也看不出"1 月 1 日"和"12 月 1 日"其实隔了 11 个月。
+ *   换成时间轴后，点的位置由真实时间戳决定，桶宽只影响刻度密度。
+ */
+export function trendPoints(trend) {
+  const points = [];
+  for (const item of trend || []) {
+    const ms = bucketToMs(item && item.bucket);
+    if (ms === null) continue;
+    points.push([ms, Number(item && item.count) || 0]);
+  }
+  return points;
+}
+
+/**
+ * 时间轴显示范围：右端留一个桶宽的余量，单点时左右各留一个桶。
+ * 为什么不留"从窗口起点（不限=1970）到现在"：那会把唯一的数据点压成轴右端的一条竖线，
+ * 比现在更难读。单点留两个桶宽的上下文，是为了让刻度有 4–5 个落点，
+ * 否则刻度会被自动细化到每 5 分钟一个，标签互相挤压（第一版修完就是这样被截图发现的）。
+ */
+export function trendAxisRange(points, bucket) {
+  const stepMs = bucketStepMs(bucket);
+  if (!points || points.length === 0) return { min: null, max: null, stepMs };
+  const first = points[0][0];
+  const last = points[points.length - 1][0];
+  if (first === last) {
+    return { min: first - stepMs, max: last + stepMs, stepMs };
+  }
+  return { min: first, max: last + stepMs, stepMs };
+}
+
+/**
+ * 刻度最小间隔：按天就是一个桶（每天一个刻度，否则 00:00 与 12:00 都写 "01-01"），
+ * 按小时是半个桶（30 分钟一个刻度，标签 `HH:mm` 不会挤）。
+ */
+export function trendTickInterval(bucket) {
+  const stepMs = bucketStepMs(bucket);
+  return bucket === "day" ? stepMs : stepMs / 2;
+}
+
+/**
+ * 时间轴刻度文案（UTC）：按天只给 `MM-DD`，按小时给 `MM-DD HH:MM`。
+ * 为什么手写格式化而不是交给 ECharts：浏览器时区不是 UTC，
+ * 默认刻度会把 00:00 显示成 08:00（UTC+8），与页面"统一 UTC"的口径打架。
+ */
+export function trendAxisLabel(ms, bucket) {
+  if (ms === null || ms === undefined) return "";
+  const iso = new Date(Number(ms)).toISOString();
+  return bucket === "day" ? iso.slice(5, 10) : `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
+}
+
+/** 两个时间戳是否落在同一个 UTC 日（同日时轴标签不必反复写日期） */
+export function sameUtcDay(a, b) {
+  if (a === null || a === undefined || b === null || b === undefined) return false;
+  const left = new Date(Number(a)).toISOString().slice(0, 10);
+  const right = new Date(Number(b)).toISOString().slice(0, 10);
+  return left === right;
+}

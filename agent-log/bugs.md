@@ -303,3 +303,25 @@
 - **没发现会怎样**：报告会宣称"拉长扫描间隔即可绕过 SYN 规则"，攻击方可信度被高估；
   更严重的是后续所有 `threshold` 类规则都会沿用"跑一次就下结论"的做法，指标天然不可复算。
 
+## B24（M10）· 聚合条目只有 `alert_id` 没有 `id`，列表页第一行就会 KeyError
+
+- **怎么发现**：聚合接口的 4 条验收用例里 3 条同时失败，报 `KeyError: 'id'`——
+  聚合 CTE 输出的列叫 `alert_id`，而原始列表的字段叫 `id`，前端和用例都按 `id` 取值。
+- **怎么验证**：`pytest backend/tests/test_aggregation.py` 直接给出失败位置（HTTP 层读 `items[0]["id"]`），
+  再对照 `/api/alerts?group=false` 的响应，确认"原始行有 id、聚合行没有"是同一份契约里的不一致。
+- **怎么修**：在 `repository._group_item` 里把 `alert_id` 统一改名成 `id`（组代表 id = 组内最早一条），
+  组内其余 id 放 `alert_ids`；排序 SQL 仍用 `alert_id` 别名，不动数据库层语义。
+- **没发现会怎样**：列表页渲染第一行就抛异常，整张表变成错误卡片；而"接口 200 且有 items"却看着像成功，
+  这类字段名错位最容易在只测状态码的冒烟里漏过。
+
+## B25（M10）· PowerShell 吞掉 JSON 里的双引号，处置接口一直 422
+
+- **怎么发现**：验证 `POST /api/alerts/{id}/status` 时返回 422，detail 是
+  `json_invalid ... "Expecting property name enclosed in double quotes"`，但同一请求在 pytest 里是 200。
+- **怎么验证**：`-d '{"status":"new"}'` 在 PowerShell 下传给原生 exe 时，内层双引号会被剥掉，
+  curl 实际发出的是 `{status:new}`；改用 `--data-binary "@body.json"` 立即 200。
+- **怎么修**：验证写接口一律把 body 落成文件再 `--data-binary`，
+  并把这个坑写进自验报告的"已知缺口"，避免下一个人再去怀疑 FastAPI 的 Body 解析。
+- **没发现会怎样**：会误判"处置接口写坏了"去改后端代码，甚至给 Body 放宽校验，
+  而真正的问题是命令行转义——B18（PowerShell 拆坏多行 `python -c`）是同一类错误的另一面。
+

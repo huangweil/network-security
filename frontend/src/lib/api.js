@@ -93,6 +93,15 @@ export async function request(path, options = {}) {
 export const api = {
   alerts: (params, signal) => request("/alerts", { params, signal }),
   alert: (id, signal) => request(`/alerts/${encodeURIComponent(id)}`, { signal }),
+  // 处置流转：改的是"告警所在的聚合组"，note 走 body，操作人走 X-Operator 头
+  updateAlertStatus: (id, status, operator, note, signal) =>
+    request(`/alerts/${encodeURIComponent(id)}/status`, {
+      method: "POST",
+      body: note ? { status, note } : { status },
+      operator,
+      signal,
+    }),
+  aggregation: (params, signal) => request("/aggregation", { params, signal }),
   stats: (params, signal) => request("/stats", { params, signal }),
   rules: (signal) => request("/rules", { signal }),
   toggleRule: (sid, enabled, operator, signal) =>

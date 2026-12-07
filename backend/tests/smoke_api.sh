@@ -68,8 +68,14 @@ say "== M4 接口冒烟 @ $API_URL =="
 check "GET /health" GET "$API_URL/health" 200 "assert d['status']=='ok'"
 
 # ---------------------------------------------------------------- 2. 告警列表
-check "GET /api/alerts (分页)" GET "$API_URL/api/alerts?page=1&page_size=5" 200 \
-  "assert set(d)=={'items','total','page','page_size','pages'}; assert d['page']==1 and d['page_size']==5"
+check "GET /api/alerts (分页/聚合)" GET "$API_URL/api/alerts?page=1&page_size=5" 200 \
+  "assert set(d)=={'items','total','page','page_size','pages','grouped','window_seconds','raw_total','merged_count','reduction_rate'}; assert d['page']==1 and d['page_size']==5; assert d['grouped'] is True and d['window_seconds']>=1; assert d['raw_total']>=d['total']"
+
+check "GET /api/alerts group=false（原始逐条）" GET "$API_URL/api/alerts?group=false&page_size=5" 200 \
+  "assert d['grouped'] is False; assert d['total']>=d['page_size'] or d['total']==0; assert 'hit_count' not in (d['items'][0] if d['items'] else {})"
+
+check "GET /api/aggregation（去重率可复算）" GET "$API_URL/api/aggregation" 200 \
+  "assert d['raw_alerts']>=d['groups']; assert 0<=d['reduction_rate']<=1; assert d['window_seconds']>=1"
 
 check "GET /api/alerts page=99999（越界必须空列表）" GET "$API_URL/api/alerts?page=99999&page_size=20" 200 \
   "assert d['items']==[], 'page 越界应返回空列表而不是报错'"
@@ -90,7 +96,18 @@ if [ -z "$ALERT_ID" ]; then
   FAILED=1
 else
   check "GET /api/alerts/$ALERT_ID（详情）" GET "$API_URL/api/alerts/$ALERT_ID" 200 \
-    "assert d['id']==$ALERT_ID; assert 'eve' in d and 'rule' in d and 'related_flow' in d and 'payload_excerpt' in d"
+    "assert d['id']==$ALERT_ID; assert 'eve' in d and 'rule' in d and 'related_flow' in d and 'payload_excerpt' in d; assert 'group' in d and 'audit' in d"
+
+  # ---------------------------------------------------------------- 3.1 处置流转
+  # 用"改成它当前的状态"来验证写路径：能走完事务与审计分支，
+  # 又不真正改动数据（冒烟脚本要可重复执行，不能留下副作用）。
+  CURRENT_STATUS="$(printf '%s' "$BODY" | "$PYTHON_BIN" -c 'import json,sys;print(json.load(sys.stdin)["status"])')"
+  check "POST /api/alerts/$ALERT_ID/status（幂等写入）" POST "$API_URL/api/alerts/$ALERT_ID/status" 200 \
+    "assert d['status']=='$CURRENT_STATUS'; assert d['changed'] is False; assert d['updated_count']==0; assert d['changed_at'] is None; assert d['operator']=='smoke-bot'; assert 'group' in d" \
+    "{\"status\": \"$CURRENT_STATUS\", \"note\": \"smoke\"}" "smoke-bot"
+
+  check "POST /api/alerts/$ALERT_ID/status（非法状态 400）" POST "$API_URL/api/alerts/$ALERT_ID/status" 400 \
+    "assert 'detail' in d" '{"status": "hacked"}' "smoke-bot"
 fi
 check "GET /api/alerts/999999（不存在必须 404）" GET "$API_URL/api/alerts/999999" 404 \
   "assert 'detail' in d"

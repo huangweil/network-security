@@ -1101,3 +1101,47 @@ details.fold[open] > summary::before {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* ===== M10 增强：告警聚合与处置流转 ===== */
+/* 聚合命中次数角标：只在 count > 1 时出现，用描边而非实底，避免和严重级别徽章抢注意力 */
+.agg-count {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 6px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+/* 处置按钮组：四个等宽按钮，点错也有"退回未处理"，不用刷新页面重来 */
+.status-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 10px;
+}
+
+.status-actions .btn {
+  min-width: 84px;
+}
+
+/* 详情页里的处置表单字段与过滤卡共用 .field，但需要垂直间距 */
+.card-body .field {
+  margin: 8px 0;
+}
+
+/* 列表工具条上的"按聚合组"开关 */
+.toolbar .toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.toolbar .toggle input {
+  accent-color: var(--accent);
+  width: 14px;
+  height: 14px;
+}

@@ -33,7 +33,7 @@ pcap / 在线网卡
    └─▶ Suricata 7（IDS，加载 rules/local.rules）
           └─▶ out/eve.json（append-only）
                  └─▶ collector：按行 tail → 解析五类事件 → SQLite（db-data 卷）
-                        ├─▶ FastAPI /api/*（只读查询 + 规则启停）
+                        ├─▶ FastAPI /api/*（查询聚合 + 处置流转 + 规则启停）
                         └─▶ Web 界面（原生 ES Module，同源托管）
 ```
 
@@ -54,7 +54,11 @@ pcap / 在线网卡
   产出 `validation/report.json` 与 `validation/report.md`（每场景 P/R/F1、总体指标、误报明细、时延、去重率）
 - [x] 变异测试（M10 起步）：4 个变种（扫描改端口段/改间隔，SQLi 改编码/改大小写），
   预判写在 `validation/predictions.md`，实测与结论见 `docs/自验报告.md` 的 M10 小节
-- [ ] 告警聚合/处置流转/事件串联/登录鉴权（M10–M12）——未做
+- [x] 告警聚合（M10/E1）：同 `signature_id` + 同五元组、相邻间隔 ≤ `DEDUP_WINDOW_SEC`（默认 60）合并为一条，
+  带命中次数、首末时间、原始告警 ID 列表；不同 sid 永不合并；列表可切回原始逐条
+- [x] 处置流转（M10/E2）：new ⇄ 已确认 / 误报 / 忽略，组级写入 + `alert_audit` 审计
+  （操作人、时间、前后状态、影响条数），详情页可操作，列表可按状态筛选
+- [ ] 事件串联 / 登录鉴权（M11–M12）——未做
 
 ## 自研规则与场景样本（M6 规则 / M7 样本）
 
@@ -103,10 +107,12 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
   （后者默认计 FP，可用 `--no-repeats-as-fp` 关闭，报告会记录口径）；
 - **时延**：给两个口径——"包时间→入库"（含 pcap 自身历史偏移，离线回放必然很大）与
   "回放墙钟→入库"（真实处理时延）；起点优先用 eve 的 `flow.start`；
-- **去重率**：原始 alert 行数 vs SQLite 新增行数，采集器按整行 sha1 去重，不做业务层聚合（M10）。
+- **去重率**：原始 alert 行数 vs SQLite 新增行数，采集器按整行 sha1 去重。
+  这是"入库去重"，与 M10 的"业务聚合"（`GET /api/aggregation` 的 groups/raw_alerts）是两个口径，不要混用。
 
-已知口径限制（如实写，不粉饰）：1000002 无样本故不参与指标；无告警聚合；采集器在宿主机以同一份
-`backend/app` 代码运行、写独立库 `validation/.tmp/td_eval.db`，不碰线上 `td.db`。
+已知口径限制（如实写，不粉饰）：1000002 无样本故不参与指标；评测报告不含业务聚合口径（聚合只在线上
+查询时计算，见 `/api/aggregation`）；采集器在宿主机以同一份 `backend/app` 代码运行、写独立库
+`validation/.tmp/td_eval.db`，不碰线上 `td.db`。
 
 变异测试（M10 起步）：
 
@@ -140,8 +146,10 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/health` | 探活 |
-| GET | `/api/alerts` | 分页列表，支持 `start/end/src_ip/signature_id/signature/severity/status/sort/order/page/page_size` |
-| GET | `/api/alerts/{id}` | 详情（含 `rule` / `eve` / `related_flow`） |
+| GET | `/api/alerts` | 分页列表（默认按聚合组），支持 `start/end/src_ip/signature_id/signature/severity/status/group/sort/order/page/page_size` |
+| GET | `/api/alerts/{id}` | 详情（含 `rule` / `eve` / `related_flow` / `group` / `audit`） |
+| POST | `/api/alerts/{id}/status` | 处置流转（body `{"status": "...", "note": "..."}`，请求头 `X-Operator`），改整组并写审计 |
+| GET | `/api/aggregation` | 聚合口径去重率：`raw_alerts` / `groups` / `merged_count` / `reduction_rate` |
 | GET | `/api/stats` | 趋势与 Top N（`start/end/bucket/top_n`） |
 | GET | `/api/rules` | 规则列表与启停状态 |
 | POST | `/api/rules/{sid}/toggle` | 启停规则（可选 body `{"enabled": bool}`，请求头 `X-Operator`） |
@@ -157,26 +165,31 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 - `RULES_PATH` / `RULES_STATE_PATH`：规则文件与启停审计 JSON
 - `FRONTEND_DIR` / `FRONTEND_VENDOR_DIR`：静态资源目录
 - `POLL_INTERVAL_SEC` / `COLLECTOR_BATCH_BYTES`：采集器参数
+- `DEDUP_WINDOW_SEC`：告警聚合窗口（秒，默认 60，上限 86400）；相邻两条间隔 ≤ N 才并入同一组
 
 ## 已知限制
 
 1. **规则启停不热重载**：只改 `rules/local.rules`，在线引擎要等下次回放/重启才生效；
    接口返回 `applied_via=next_replay` 如实说明。语法校验用 `docker compose exec suricata suricata -T -c /etc/suricata/suricata.yaml`。
 2. **无鉴权**：任何能访问 8000 端口的人都能启停规则（M11 补）。
-3. **处置状态只读**：`status` 恒为 `new`，M10 才提供状态流转接口。
-4. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
+3. **处置无身份认证**：`X-Operator` 是自报工号，任何人都能填任意名字；审计记录的是"谁声称操作"，
+   不是"谁有权操作"，鉴权随 M11 补。
+4. **聚合是查询时计算**：同一份数据换窗口 N 就换分组，不做物化；大库（百万行级）的聚合查询性能未压测，
+   当前规模（10 万行内）实测可用。组状态取"组内最近一次处置"，组内混排状态会标 `status_mixed`。
+5. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
    静态资源是只读挂载，改前端刷新即可。
-5. **评测口径有限**：M9 只跑 6 个自造样本、9 条期望；没有真实流量、没有告警聚合，
-   Precision 按告警条数算会被"逐请求告警"自然压低，不代表线上误报率。指标只从 `validation/report.json` 读。
-6. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
+6. **评测口径有限**：M9 只跑 6 个自造样本、9 条期望；没有真实流量、没有告警聚合，
+   Precision 按告警条数算会被"逐请求告警"自然压低，不代表线上误报率。指标只从 `validation/report.json` 读；
+   聚合口径的去重率（`/api/aggregation`）是另一套统计，不参与评测指标。
+7. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
    拿内网源打它只能得到结构性漏报，故不伪造命中，补样本放 M10，评测里也不计该规则指标。
-7. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
+8. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
    （同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发，M7 复核仍如此）；稳定的是"不足阈值 0 条、达标窗口内 1 条"。
    文档只承诺条数与命中的 sid，不承诺逐字节一致的时间戳。
-8. **同源高密度流量可能"计数打亮"**：M7 实测单源 180 条 HTTP 会话会让 1000001 偶发误报
+9. **同源高密度流量可能"计数打亮"**：M7 实测单源 180 条 HTTP 会话会让 1000001 偶发误报
    （按包时间算远低于阈值），属 `threshold` 离线回放的计数压缩问题。样本侧已用"多源分散"规避，
    规则侧未改；真实线上高密度同源流量仍需按此风险看待。
-9. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
+10. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
    不能代表完整 SSH 爆破行为（解析器也未启用 ssh app-layer）。
 
 ## 目录

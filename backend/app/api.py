@@ -1,10 +1,11 @@
-"""FastAPI 查询接口（M4）：告警列表/详情、统计、规则管理。
+"""FastAPI 接口：告警列表/详情（含聚合）、处置流转、统计、规则管理。
 
 分层约定（详见 .codebuddy/rules/collector-and-api.md）：
   - 本文件只做参数校验、连接管理、响应组装与错误码，不写 SQL；
   - 所有 SQL 在 repository.py，规则文件操作在 rules.py；
-  - 连接一律只读（db.connect(..., writable=False)），API 不写事件表；
-    唯一的写操作是规则文件与它的审计 JSON。
+  - 读接口用只读连接（db.connect(..., writable=False)）；
+  - M10 起唯一的数据库写操作是"处置状态变更"（events.status + alert_audit），
+    走 _write_conn()，SQL 仍在 repository.set_group_status 里参数化。
 
 错误码口径：
   400 —— 参数不合法（时间格式、status 枚举、page_size 越界、sort/order 非白名单）
@@ -67,6 +68,33 @@ def _read_conn() -> Iterator[sqlite3.Connection | None]:
         # 统一转 503，不把 sqlite 的英文堆栈直接甩给前端
         logger.error("查询失败: %s", exc)
         raise HTTPException(status_code=503, detail="数据库查询失败") from exc
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _write_conn() -> Iterator[sqlite3.Connection]:
+    """可写连接（处置状态变更用）。
+
+    为什么在写路径里调 init_schema：老卷里可能还没有 alert_audit 表，
+    API 先于采集器被访问时写审计会直接报 "no such table"。
+    init_schema 是幂等的（CREATE IF NOT EXISTS + PRAGMA 检查补列），
+    把它当作"连接到库时确保结构就位"的一部分，比依赖启动顺序可靠。
+    """
+    path = settings.db_path()
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="告警不存在（数据库尚未生成）")
+    try:
+        conn = db.connect(path)
+        db.init_schema(conn)
+    except (sqlite3.Error, OSError) as exc:
+        logger.error("数据库打开失败（写）: %s (%s)", path, exc)
+        raise HTTPException(status_code=503, detail="数据库暂时不可用") from exc
+    try:
+        yield conn
+    except sqlite3.Error as exc:
+        logger.error("写入失败: %s", exc)
+        raise HTTPException(status_code=503, detail="数据库写入失败") from exc
     finally:
         conn.close()
 
@@ -150,12 +178,18 @@ def list_alerts(
     signature: str | None = Query(None, description="签名名称模糊匹配"),
     severity: int | None = Query(None, description="严重级别精确匹配（1–3）"),
     status: str | None = Query(None, description="处置状态：new/confirmed/false_positive/ignored"),
+    group: bool = Query(True, description="按聚合组展示（false 返回原始告警逐条）"),
     sort: str = Query("ts_epoch", description="排序字段：ts_epoch/severity/id/dest_port"),
     order: str = Query("desc", description="asc 或 desc"),
     page: int = Query(1),
     page_size: int = Query(DEFAULT_PAGE_SIZE),
 ) -> dict:
-    """告警分页列表。固定只返回 event_type='alert' 的行。"""
+    """告警分页列表。默认按聚合组返回（同 sid + 同五元组、间隔 ≤ 窗口的合并为一条）。
+
+    status 过滤作用于"组状态"（组内最近一次处置的状态），保证条数与命中计数
+    不随筛选条件漂移；窗口 N 来自 DEDUP_WINDOW_SEC，不开放给调用方随意指定，
+    否则同一个页面上"组"的含义会变来变去。
+    """
     _validate_paging(page, page_size)
     sort, order = _validate_sort(sort, order)
     filters = repository.AlertFilters(
@@ -170,18 +204,47 @@ def list_alerts(
     if filters.start is not None and filters.end is not None and filters.start > filters.end:
         raise HTTPException(status_code=400, detail="start 不能晚于 end")
 
+    if not group:
+        with _read_conn() as conn:
+            if conn is None:
+                return {"items": [], "total": 0, "page": page, "page_size": page_size, "pages": 0}
+            data = repository.list_alerts(
+                conn, filters, page=page, page_size=page_size, sort=sort, order=order
+            )
+            data["grouped"] = False
+            return data
+
+    window = settings.aggregate_window()
     with _read_conn() as conn:
         if conn is None:
-            return {"items": [], "total": 0, "page": page, "page_size": page_size, "pages": 0}
-        return repository.list_alerts(
-            conn, filters, page=page, page_size=page_size, sort=sort, order=order
+            return {
+                "items": [],
+                "total": 0,
+                "page": page,
+                "page_size": page_size,
+                "pages": 0,
+                "grouped": True,
+                "window_seconds": window,
+                "raw_total": 0,
+                "merged_count": 0,
+                "reduction_rate": 0.0,
+            }
+        return repository.list_alert_groups(
+            conn,
+            filters,
+            window=window,
+            page=page,
+            page_size=page_size,
+            sort=sort,
+            order=order,
         )
 
 
 # ---------------------------------------------------------------- 告警详情
 @router.get("/alerts/{alert_id}")
 def get_alert(alert_id: int = Path(..., ge=1)) -> dict:
-    """单条告警详情：原始 eve JSON、规则原文、同一 flow 的关联 flow。"""
+    """单条告警详情：原始 eve JSON、规则原文、关联 flow、所在聚合组与处置历史。"""
+    window = settings.aggregate_window()
     with _read_conn() as conn:
         if conn is None:
             raise HTTPException(status_code=404, detail=f"告警 {alert_id} 不存在")
@@ -189,6 +252,10 @@ def get_alert(alert_id: int = Path(..., ge=1)) -> dict:
         if item is None:
             raise HTTPException(status_code=404, detail=f"告警 {alert_id} 不存在")
         related = repository.get_related_flows(conn, item.get("flow_id"))
+        group = repository.get_alert_group(conn, alert_id, window)
+        audit = (
+            repository.group_audit(conn, group["alert_ids"]) if group is not None else []
+        )
 
     # 原始行解析失败要回落原文而不是 500：raw_json 是审计证据，展示原文同样有意义
     eve: Any = item.pop("raw_json", None)
@@ -202,7 +269,48 @@ def get_alert(alert_id: int = Path(..., ge=1)) -> dict:
     item["rule"] = rule_info
     item["eve"] = eve
     item["related_flow"] = related
+    item["group"] = group
+    item["audit"] = _fold_audit(audit)
+    item["aggregate_window_seconds"] = window
     return item
+
+
+def _fold_audit(rows: list[dict]) -> list[dict]:
+    """把"逐条原始告警审计"折叠成"一次操作一条"。
+
+    一次组级处置会给组内每条告警各写一行审计；直接展示会出现 5 行内容几乎相同
+    的记录，看起来像重复点击。按（时间 + 操作人 + 状态流转 + 备注）折叠后
+    用 affected 表示影响条数，既保留了每条的原始证据，也读得懂。
+    """
+    folded: dict[tuple, dict] = {}
+    for row in rows:
+        key = (
+            row.get("changed_at"),
+            row.get("operator"),
+            row.get("from_status"),
+            row.get("to_status"),
+            row.get("note"),
+        )
+        entry = folded.get(key)
+        if entry is None:
+            entry = {
+                "changed_at": row.get("changed_at"),
+                "operator": row.get("operator"),
+                "from_status": row.get("from_status"),
+                "to_status": row.get("to_status"),
+                "note": row.get("note"),
+                "alert_ids": [],
+            }
+            folded[key] = entry
+        entry["alert_ids"].append(row.get("alert_id"))
+    result = []
+    for entry in folded.values():
+        entry["alert_ids"] = sorted(int(item) for item in entry["alert_ids"] if item is not None)
+        entry["affected"] = len(entry["alert_ids"])
+        result.append(entry)
+    # 最新的操作排在最前：changed_at 是毫秒级 ISO 串，字符串序即时间序
+    result.sort(key=lambda entry: str(entry["changed_at"] or ""), reverse=True)
+    return result
 
 
 def _rule_for_signature(signature_id: int | None) -> dict | None:
@@ -217,6 +325,113 @@ def _rule_for_signature(signature_id: int | None) -> dict | None:
     if rule is None:
         return None
     return rule.as_dict()
+
+
+# ---------------------------------------------------------------- 处置流转（M10/E2）
+NOTE_MAX_LEN = 200
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _sanitize_note(raw: Any) -> str | None:
+    """备注只入库、不参与任何 SQL 拼接；仍要清洗控制字符与长度。
+
+    控制字符会把审计表写成一行"看起来正常、实际带换行"的记录，
+    导出来按行解析时直接错位，所以在这里就掐掉。
+    """
+    if raw is None:
+        return None
+    text = _CONTROL_RE.sub(" ", str(raw)).strip()
+    return text[:NOTE_MAX_LEN] or None
+
+
+@router.post("/alerts/{alert_id}/status")
+def update_alert_status(
+    alert_id: int = Path(..., ge=1),
+    payload: dict | None = Body(None),
+    x_operator: str | None = Header(None, alias="X-Operator"),
+) -> dict:
+    """把告警所在聚合组的状态改成指定值（new/confirmed/false_positive/ignored）。
+
+    - 改的是"整组"：列表按组展示、按组筛选，组内状态不一致会让筛选结果自相矛盾；
+    - 每次变更逐条写 alert_audit（谁/何时/从什么改成什么），可回查；
+    - operator 来自 X-Operator 头，缺失回落 anonymous 并在响应里如实返回，
+      不假装"系统自动处置"。
+    """
+    if payload is None or not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象，且包含 status")
+    target = payload.get("status")
+    if not isinstance(target, str) or target not in repository.ALERT_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status 取值非法，允许: {', '.join(repository.ALERT_STATUSES)}",
+        )
+    operator = _sanitize_operator(x_operator)
+    note = _sanitize_note(payload.get("note"))
+    window = settings.aggregate_window()
+
+    with _write_conn() as conn:
+        group = repository.get_alert_group(conn, alert_id, window)
+        if group is None:
+            raise HTTPException(status_code=404, detail=f"告警 {alert_id} 不存在")
+        result = repository.set_group_status(conn, group, target, operator, note)
+        audit = _fold_audit(repository.group_audit(conn, group["alert_ids"]))
+
+    logger.info(
+        "处置状态变更 alert=%s group=%s %s -> %s operator=%s affected=%s",
+        alert_id,
+        group.get("group_key"),
+        result["previous_statuses"],
+        target,
+        operator,
+        result["updated_count"],
+    )
+    return {
+        "alert_id": alert_id,
+        "group": group,
+        "status": result["status"],
+        "previous_statuses": result["previous_statuses"],
+        "updated_count": result["updated_count"],
+        "changed": result["updated_count"] > 0,
+        "alert_ids": result["alert_ids"],
+        "operator": result["operator"],
+        "changed_at": result["changed_at"],
+        "note": note,
+        "window_seconds": window,
+        "audit": audit,
+    }
+
+
+@router.get("/aggregation")
+def get_aggregation(
+    start: str | None = Query(None, description="起始时间（含），缺省为全部数据"),
+    end: str | None = Query(None, description="结束时间（不含），缺省为当前时间+1天"),
+) -> dict:
+    """聚合口径的去重率：原始告警条数 vs 聚合组数。
+
+    默认时间窗取"全部 + 未来一天"：回放数据的时间戳是历史时间，
+    用统计接口那种"最近 24 小时"的默认值会得到 0 条，指标就没法复算了。
+    """
+    start_ts = _parse_time(start, "start")
+    end_ts = _parse_time(end, "end")
+    if start_ts is None:
+        start_ts = 0.0
+    if end_ts is None:
+        end_ts = datetime.now(timezone.utc).timestamp() + 86400
+    if start_ts > end_ts:
+        raise HTTPException(status_code=400, detail="start 不能晚于 end")
+
+    window = settings.aggregate_window()
+    with _read_conn() as conn:
+        if conn is None:
+            return {
+                "window": {"start": start_ts, "end": end_ts},
+                "window_seconds": window,
+                "raw_alerts": 0,
+                "groups": 0,
+                "merged_count": 0,
+                "reduction_rate": 0.0,
+            }
+        return repository.aggregation_summary(conn, start=start_ts, end=end_ts, window=window)
 
 
 # ---------------------------------------------------------------- 统计

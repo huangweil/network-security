@@ -43,6 +43,8 @@ const DEFAULT_STATE = {
   signature_id: "",
   severity: "",
   status: "",
+  // 默认按聚合组展示（同 sid + 同五元组、间隔 ≤ 窗口）；关掉后逐条看原始告警
+  group: true,
   sort: "ts_epoch",
   order: "desc",
   page: 1,
@@ -60,6 +62,7 @@ function stateFromQuery(query) {
     signature_id: query.signature_id || "",
     severity: query.severity || "",
     status: query.status || "",
+    group: query.group === "0" ? false : true,
     sort: query.sort || DEFAULT_STATE.sort,
     order: query.order || DEFAULT_STATE.order,
     page: Number(query.page) > 0 ? Math.floor(Number(query.page)) : 1,
@@ -90,6 +93,8 @@ function buildParams(state) {
   if (state.signature_id.trim()) params.signature_id = Number(state.signature_id.trim());
   if (state.severity) params.severity = Number(state.severity);
   if (state.status) params.status = state.status;
+  // 只有"关掉聚合"才传参数：默认值不进地址栏，链接更短且与后端默认一致
+  if (!state.group) params.group = "false";
   for (const key of Object.keys(params)) {
     if (params[key] === "" || Number.isNaN(params[key])) delete params[key];
   }
@@ -261,6 +266,7 @@ export function renderAlerts({ query }) {
     sidInput.value = "";
     severitySelect.value = "";
     statusSelect.value = "";
+    groupToggle.checked = DEFAULT_STATE.group;
     startInput.value = "";
     endInput.value = "";
     state.range = "all";
@@ -295,9 +301,24 @@ export function renderAlerts({ query }) {
     },
   );
 
+  // 聚合开关：默认开。关掉是为了让运维核对"这一组到底是哪几条原始告警"
+  // 以及验证去重率（原始条数 vs 聚合条数），不用另开接口调试工具。
+  const groupToggle = el("input", {
+    type: "checkbox",
+    checked: state.group,
+    attrs: { "aria-label": "按聚合组展示" },
+    on: {
+      change: (event) => {
+        state.group = event.target.checked;
+        apply(true);
+      },
+    },
+  });
+
   const toolbar = el("div", { class: "toolbar" }, [
     countLabel,
     el("span", { class: "spacer" }),
+    el("label", { class: "toggle" }, ["按聚合组", groupToggle]),
     el("label", {}, ["排序", sortSelect]),
     el("label", {}, ["方向", orderSelect]),
     el("label", {}, ["每页", pageSizeSelect]),
@@ -349,8 +370,19 @@ export function renderAlerts({ query }) {
     countLabel.append(
       document.createTextNode("共 "),
       el("strong", { text: formatNumber(data.total) }),
-      document.createTextNode(" 条"),
+      document.createTextNode(data.grouped ? " 组告警" : " 条告警"),
     );
+    // 去重率就地展示：原始条数来自后端 raw_total（同一次查询、同一时间窗），
+    // 不是前端自己数出来的，避免"两个数字口径不同"。
+    if (data.grouped && Number(data.raw_total) > 0) {
+      countLabel.append(
+        document.createTextNode(
+          `（原始 ${formatNumber(data.raw_total)} 条，合并 ${formatNumber(data.merged_count)} 条，去重率 ${
+            (Number(data.reduction_rate) * 100).toFixed(1)
+          }%）`,
+        ),
+      );
+    }
 
     if (data.total > 0 && items.length === 0 && data.pages > 0) {
       // page 越界：后端按约定返回 200 + 空 items，这里给出可操作的提示而不是空白表格
@@ -418,8 +450,12 @@ export function renderAlerts({ query }) {
           },
         },
         [
+          // 聚合行显示"首条 → 末条"：只看其中一端会误判"一次性事件"
           el("td", { class: "mono", attrs: { title: displayValue(item.ts_utc || item.timestamp, "") } }, [
             text(formatTime(item.ts_utc || item.timestamp)),
+            item.last_seen && item.last_seen !== item.first_seen
+              ? el("div", { class: "cell-ip sub", text: `→ ${formatTime(item.last_seen)}` })
+              : null,
           ]),
           el("td", {}, [
             el("div", { class: "flow-cell" }, [
@@ -436,6 +472,21 @@ export function renderAlerts({ query }) {
             el("div", { class: "sig" }, [
               el("span", { class: "name", text: displayValue(item.signature) }),
               el("span", { class: "sid", text: `sid ${displayValue(item.signature_id, "-")}` }),
+              // 命中次数只在 >1 时展示：单条告警加个 "×1" 只是噪音
+              item.hit_count > 1
+                ? el("span", {
+                    class: "agg-count",
+                    text: `×${formatNumber(item.hit_count)}`,
+                    attrs: { title: `${item.hit_count} 条原始告警合并（原始 id：${(item.alert_ids || []).join(", ")}）` },
+                  })
+                : null,
+              Array.isArray(item.alert_ids) && item.alert_ids.length > 1
+                ? el("span", {
+                    class: "tag",
+                    text: `${item.alert_ids.length} 条`,
+                    attrs: { title: `含原始告警 id：${item.alert_ids.join(", ")}` },
+                  })
+                : null,
               // payload 摘录只作行内线索：同样经 text() 进入 DOM，恶意标记只会显示成字符。
               // 上限由后端截断到 120 字符，这里再加 CSS 单行省略，避免撑破表格。
               item.payload_excerpt
@@ -536,6 +587,8 @@ export function renderAlerts({ query }) {
       signature_id: state.signature_id,
       severity: state.severity,
       status: state.status,
+      // 只有"关掉聚合"才写进地址栏，刷新后才保持住这个选择
+      group: state.group ? "" : "0",
       sort: state.sort,
       order: state.order,
       page: state.page,

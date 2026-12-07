@@ -218,10 +218,28 @@ def test_missing_static_path_is_404_not_500(api) -> None:
 
 
 def test_alerts_basic_shape_and_paging(api) -> None:
+    """列表默认按聚合组返回（M10/E1）：多出的 grouped/window/raw_total 是契约的一部分。
+
+    造数里每条告警的五元组都不同（dest_port / src_port 递增），所以 12 条原始告警
+    恰好是 12 组；聚合行为本身在 test_aggregation.py 里单独验证。
+    """
     status, body = _get(api["base"], "/api/alerts?page=1&page_size=5")
     assert status == 200
-    assert set(body) == {"items", "total", "page", "page_size", "pages"}
+    assert set(body) == {
+        "items",
+        "total",
+        "page",
+        "page_size",
+        "pages",
+        "grouped",
+        "window_seconds",
+        "raw_total",
+        "merged_count",
+        "reduction_rate",
+    }
+    assert body["grouped"] is True and body["window_seconds"] == 60
     assert body["total"] == 12 and body["pages"] == 3 and len(body["items"]) == 5
+    assert body["raw_total"] == 12 and body["reduction_rate"] == 0.0
     first = body["items"][0]
     for key in (
         "id",
@@ -236,8 +254,15 @@ def test_alerts_basic_shape_and_paging(api) -> None:
         "severity",
         "status",
         "payload_excerpt",
+        # 聚合组字段（M10）：命中次数与原始告警 id 列表
+        "hit_count",
+        "alert_ids",
+        "first_seen",
+        "last_seen",
+        "group_key",
     ):
         assert key in first, f"列表条目缺字段 {key}"
+    assert first["hit_count"] >= 1 and isinstance(first["alert_ids"], list)
     # 默认按时间倒序，第一条是造数里最后写入的那条（status=confirmed）
     assert first["status"] in {"new", "confirmed"}
     _, oldest = _get(api["base"], "/api/alerts?sort=id&order=asc&page_size=1")

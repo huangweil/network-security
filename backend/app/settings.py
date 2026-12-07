@@ -11,11 +11,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 
 # backend/app/settings.py → parents[0]=app, [1]=backend, [2]=仓库根
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+logger = logging.getLogger("td.settings")
 
 
 def _env(name: str, default: str) -> str:
@@ -36,6 +39,36 @@ def rules_path() -> str:
 def rules_state_path() -> str:
     """规则启停的审计状态 JSON（只记 operator/updated_at，enabled 以规则文件为准）。"""
     return _env("RULES_STATE_PATH", str(REPO_ROOT / "rules" / ".rule_state.json"))
+
+
+# 聚合窗口的默认值与上限：默认 60 秒对齐 .env.example 的 DEDUP_WINDOW_SEC；
+# 上限 1 天是为了挡住"填个 99999999"把整月告警并成一条的误操作。
+DEFAULT_AGG_WINDOW_SEC = 60
+MAX_AGG_WINDOW_SEC = 86400
+
+
+def aggregate_window() -> int:
+    """告警聚合窗口（秒）：同 signature_id + 同五元组、相邻两条间隔 ≤ N 秒则并成一条。
+
+    为什么在调用时读 env 而不是模块级常量：pytest 要用 monkeypatch 改窗口验证
+    "窗口变了分组就变"，模块级缓存会让测试假绿。非法值不抛异常而是回落默认值并告警，
+    因为这是展示口径参数，不值得让整个 API 起不来。
+    """
+    raw = os.getenv("DEDUP_WINDOW_SEC", "")
+    if not raw:
+        return DEFAULT_AGG_WINDOW_SEC
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("DEDUP_WINDOW_SEC 不是整数，回退默认 %s", DEFAULT_AGG_WINDOW_SEC)
+        return DEFAULT_AGG_WINDOW_SEC
+    if value < 1:
+        logger.warning("DEDUP_WINDOW_SEC=%s 小于 1，回退默认 %s", value, DEFAULT_AGG_WINDOW_SEC)
+        return DEFAULT_AGG_WINDOW_SEC
+    if value > MAX_AGG_WINDOW_SEC:
+        logger.warning("DEDUP_WINDOW_SEC=%s 超过上限，按 %s 处理", value, MAX_AGG_WINDOW_SEC)
+        return MAX_AGG_WINDOW_SEC
+    return value
 
 
 def frontend_dir() -> str:

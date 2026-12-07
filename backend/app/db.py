@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS events (
     severity     INTEGER,
     payload      TEXT,                     -- 明文摘要；无 payload 的事件为 NULL
     raw_json     TEXT    NOT NULL,         -- 原始行，便于详情页展示与回溯
-    -- 处置状态（M4/F4）：默认 'new'，本阶段只做查询过滤，状态流转留到 M10。
+    -- 处置状态（M4/F4，M10/E2 起可流转）：默认 'new'，变更时同步写 alert_audit。
     -- 为什么 NOT NULL DEFAULT：新增列后 INSERT 会显式列出该列，缺失值必须能安全回落，
     -- 否则一次 NULL 就会让整批写入失败（见 write_batch 的 _COLUMN_DEFAULTS）。
     status       TEXT    NOT NULL DEFAULT 'new',  -- new / confirmed / false_positive / ignored
@@ -55,6 +55,25 @@ CREATE INDEX IF NOT EXISTS idx_events_type_ts    ON events (event_type, ts_epoch
 CREATE INDEX IF NOT EXISTS idx_events_sig        ON events (signature_id);
 -- 注意：status 相关索引不放这里。老库执行这段 SCHEMA 时 status 列还没被 migrate 补上，
 -- CREATE INDEX 会直接报 "no such column: status"，所以它放在 migrate() 的 ALTER 之后。
+
+-- 处置审计（M10/E2）：每次状态变更写一行，谁在什么时候把哪条告警从什么状态改成了什么状态。
+-- 为什么单独一张表而不是只依赖 events.operator/updated_at：
+--   后者只能回答"最近一次是谁"，回答不了"改过几次、改之前是什么"，出事时无法复述过程。
+-- alert_id 存的是单条原始告警 id：一次组级操作会写 N 行，
+--   前端按（时间+操作人+目标状态）折叠展示为一条"影响 N 条"的记录。
+CREATE TABLE IF NOT EXISTS alert_audit (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id    INTEGER NOT NULL,          -- 被处置的原始告警（events.id）
+    group_key   TEXT,                      -- 聚合组标识（可读字符串，仅便于排查，不作为外键）
+    from_status TEXT,                      -- 变更前状态；NULL 表示历史行没有状态
+    to_status   TEXT NOT NULL,
+    operator    TEXT NOT NULL,             -- 操作人（X-Operator，缺省 anonymous）
+    changed_at  TEXT NOT NULL,             -- UTC ISO8601（毫秒）
+    note        TEXT                       -- 备注，可空
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_alert ON alert_audit (alert_id, changed_at);
+CREATE INDEX IF NOT EXISTS idx_audit_group ON alert_audit (group_key, changed_at);
 
 -- 读取位置：与事件写入放在同一事务里提交。
 -- 这是"行已入库 <=> offset 已前进"的原子保证，单独一个 offset 文件做不到。

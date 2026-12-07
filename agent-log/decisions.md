@@ -391,3 +391,15 @@
   重复提交同一状态 `updated_count=0`，不产生审计噪音。前端按（时间+操作人+状态）折叠成 1 条。
 - 如果重来：还是 B，但会把 `alert_audit` 的折叠逻辑直接做在 SQL 层（GROUP BY changed_at/operator），
   现在是查出来再在 Python 折叠，数据量大时要多传一些行。
+
+## D32 · 规则加载耗时：从 stats 里"找"一个字段，还是自己实测？
+
+- 选项 A：在 stats 里找/补一个耗时字段（例如给引擎开 debug、或读 `last_reload` 差值）。
+- 选项 B：承认 stats 没有该字段，用 `suricata -T` 冷启动实测并落 `out/rules_load.json`，接口合并展示。
+
+- AI 建议：A，理由是"需求说从 stats 取，最好都在一个数据源里"。
+- 我的判断：B。真实 stats 只有 `rules_loaded/last_reload`，`last_reload` 是时间点不是耗时；
+  硬凑出来的"耗时"无法解释，等于给面板加一个假指标。B 的代价是数值含容器 exec 开销（几百毫秒级），
+  但口径写清楚就能用。
+- 结果：`make engine-cost` 产出中位数 233.1ms（3 次样本 248.4/233.1/228.9），面板同时显示 measured_at + 引擎版本 + 命令。
+- 如果重来：还是 B；下一步若要做热重载观测，应该在 `reload` 前后打点，而不是从 stats 猜。

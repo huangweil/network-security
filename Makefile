@@ -12,7 +12,7 @@ PYTHON ?= python
 SVC    ?= backend
 PCAP   := $(notdir $(FILE))
 
-.PHONY: help up down ps logs health replay collect test validate rules-check smoke clean
+.PHONY: help up down ps logs health replay collect test validate rules-check engine-cost smoke clean
 
 help:
 	@echo "make up                 启动 suricata + backend + collector（后台运行）"
@@ -25,6 +25,7 @@ help:
 	@echo "make test               跑 backend 单元测试（pytest）"
 	@echo "make validate           回放全部 pcap 并比对 ground_truth（M9 实现）"
 	@echo "make rules-check        用引擎自身校验规则语法（suricata -T）"
+	@echo "make engine-cost        实测规则加载耗时 → out/rules_load.json（引擎状态面板读取）"
 	@echo "make smoke              逐接口 curl 冒烟（需先 make up）"
 	@echo "make clean              停服务并删除 SQLite 卷（数据会丢，慎用）"
 
@@ -75,6 +76,11 @@ validate:
 # POST /api/rules/{sid}/toggle 只能保证"文件改对了"，语法是否合法必须用这条命令复核。
 rules-check:
 	docker compose exec -T suricata suricata -T -c /etc/suricata/suricata.yaml
+
+# 引擎状态面板的"规则加载耗时"：stats 事件里没有这个字段，只能实测冷启动 -T。
+# 结果落 out/rules_load.json（运行时产物，不入库）；不跑这个目标时面板显示"未测量"。
+engine-cost:
+	$(PYTHON) validation/measure_rules_load.py
 
 # 接口冒烟：逐个 curl 并断言 JSON 字段，覆盖 page 越界与规则启停往返
 smoke:

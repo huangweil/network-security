@@ -121,13 +121,16 @@ class Collector:
         self._buf = data[last_nl + 1 :]
         new_offset = offset + len(stream)
 
-        rows, skipped = self._parse_lines(stream)
-        inserted = db.write_batch(self.conn, self.shard, st.st_ino, new_offset, rows)
+        rows, stats, skipped = self._parse_lines(stream)
+        inserted = db.write_batch(
+            self.conn, self.shard, st.st_ino, new_offset, rows, stats
+        )
         logger.info(
-            "[batch] lines=%d inserted=%d dup=%d skipped=%d offset=%d",
-            len(rows) + skipped,
+            "[batch] lines=%d inserted=%d dup=%d stats=%d skipped=%d offset=%d",
+            len(rows) + len(stats) + skipped,
             inserted,
             len(rows) - inserted,
+            len(stats),
             skipped,
             new_offset,
         )
@@ -154,15 +157,27 @@ class Collector:
         _, offset = db.read_state(self.conn, self.shard)
         return st.st_size > offset + len(self._buf)
 
-    def _parse_lines(self, stream: bytes) -> tuple[list[dict], int]:
-        """把一段完整行数据切成行并解析；坏行只记账不中断。"""
+    def _parse_lines(self, stream: bytes) -> tuple[list[dict], list[dict], int]:
+        """把一段完整行数据切成行并解析；坏行只记账不中断。
+
+        返回 (事件行, stats 快照行, 跳过数)。stats 单独一路：它进 engine_stats 表，
+        与 events 表结构无关，但必须与 events 同事务提交（见 db.write_batch）。
+        """
         rows: list[dict] = []
+        stats: list[dict] = []
         skipped = 0
         for line in stream.split(b"\n"):
             if not line.strip():
                 continue
             try:
                 row = parser.parse_line(line)
+                if row is None:
+                    # parse_line 只认五类事件；stats 走自己的解析器，
+                    # 其它类型（如 eve 的流内 anomaly）仍按 unsupported 跳过。
+                    stat = parser.parse_stats(line)
+                    if stat is not None:
+                        stats.append(stat)
+                        continue
             except (ValueError, UnicodeDecodeError) as exc:
                 # 完整但坏掉的行（如引擎写到一半又补了换行）：跳过，但 offset 必须前进，
                 # 否则采集器会永远卡在这行上。
@@ -174,7 +189,7 @@ class Collector:
                 self._count_skip("unsupported_event_type")
                 continue
             rows.append(row)
-        return rows, skipped
+        return rows, stats, skipped
 
     def _count_skip(self, reason: str) -> None:
         """跳过原因累计到 1000 条打一次汇总，避免日志被 stats 事件打爆。"""

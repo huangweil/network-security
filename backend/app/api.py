@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
@@ -432,6 +433,73 @@ def get_aggregation(
                 "reduction_rate": 0.0,
             }
         return repository.aggregation_summary(conn, start=start_ts, end=end_ts, window=window)
+
+
+# ---------------------------------------------------------------- 引擎可观测（M10/E3）
+def _load_engine_meta() -> dict | None:
+    """读"规则加载耗时"实测文件；读不到就返回 None，让面板显示"未测量"。
+
+    为什么不在这里兜底成 0：0ms 是个看起来正常的假数字，
+    会让人相信"规则加载瞬间完成"，而事实是根本没测过。
+    """
+    path = settings.engine_meta_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            meta = json.load(handle)
+    except FileNotFoundError:
+        logger.warning("规则加载耗时实测文件不存在: %s（可跑 make engine-cost）", path)
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning("规则加载耗时实测文件不可解析: %s (%s)", path, exc)
+        return None
+    if not isinstance(meta, dict) or not isinstance(meta.get("duration_ms"), (int, float)):
+        logger.warning("规则加载耗时实测文件缺 duration_ms: %s", path)
+        return None
+    return {
+        "duration_ms": round(float(meta["duration_ms"]), 1),
+        "measured_at": meta.get("measured_at"),
+        "rules_loaded": meta.get("rules_loaded"),
+        "engine_version": meta.get("engine_version"),
+        "source": meta.get("source"),
+        "command": meta.get("command"),
+    }
+
+
+@router.get("/engine/status")
+def get_engine_status(
+    window: int = Query(300, ge=30, le=86400, description="告警吞吐统计窗口（秒）")
+) -> dict:
+    """引擎状态面板：运行状态 / 丢包计数 / 告警吞吐 / 规则情况。
+
+    数据来源：
+      - 运行状态、丢包、包速率、流表、规则条数 ← eve.json 的 stats 事件（engine_stats 表）
+      - 告警吞吐 ← events 表最近 window 秒入库的 alert 条数 ÷ window（与列表同源）
+      - 规则加载耗时 ← out/rules_load.json（宿主侧 `suricata -T` 实测），stats 里没有该字段
+    """
+    now = time.time()
+    with _read_conn() as conn:
+        if conn is None:
+            data = {
+                "engine": {"state": "no_data", "last_seen": None, "stats_age_sec": None},
+                "rules": {"loaded": None, "failed": None, "skipped": None, "last_reload": None},
+                "capture": {"packets": None, "drops": None, "ifdrops": None,
+                            "errors": None, "drop_rate": None},
+                "alerts": {"throughput_per_sec": 0.0, "window_sec": window,
+                           "count_in_window": 0, "engine_total": None, "suppressed": None,
+                           "engine_rate_per_sec": None},
+                "packets_per_sec": None,
+                "flow": {"total": None, "active": None},
+                "decoder": {"pkts": None, "bytes": None},
+                "stats_age_sec": None,
+            }
+        else:
+            data = repository.engine_status(conn, now=now, alert_window_sec=window)
+    load = _load_engine_meta()
+    data["rules"]["load"] = load
+    data["rules"]["load_missing_hint"] = (
+        None if load else "未测量：在仓库根目录跑 make engine-cost（冷启动 suricata -T 计时）"
+    )
+    return data
 
 
 # ---------------------------------------------------------------- 统计

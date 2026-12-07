@@ -75,6 +75,37 @@ CREATE TABLE IF NOT EXISTS alert_audit (
 CREATE INDEX IF NOT EXISTS idx_audit_alert ON alert_audit (alert_id, changed_at);
 CREATE INDEX IF NOT EXISTS idx_audit_group ON alert_audit (group_key, changed_at);
 
+-- 引擎统计快照（M10/E3）：eve.json 的 stats 事件，用于"引擎可观测"面板。
+-- 为什么单独一张表而不是塞进 events：stats 没有五元组/签名，列表页、评测、聚合都不想看到它；
+-- 但它需要保留"每次快照"，因为丢包/吞吐是增量指标，只看最新一行算不出速率。
+-- fingerprint 与 events 同源（sha1 原始行）：kill -9 重放同一批不会产生重复快照。
+CREATE TABLE IF NOT EXISTS engine_stats (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint         TEXT    NOT NULL UNIQUE,
+    timestamp           TEXT    NOT NULL,   -- eve.json 原始时间戳
+    ts_utc              TEXT,
+    ts_epoch            REAL,
+    uptime              INTEGER,            -- 引擎运行秒数（pcap 单次回放恒为 0）
+    kernel_packets      INTEGER,            -- 抓包层收到的包
+    kernel_drops        INTEGER,            -- 内核丢包（面板的"丢包计数"）
+    kernel_ifdrops      INTEGER,            -- 网卡层丢包（部分版本才有，缺失存 NULL）
+    capture_errors      INTEGER,
+    decoder_pkts        INTEGER,
+    decoder_bytes       INTEGER,
+    flow_total          INTEGER,
+    flow_active         INTEGER,
+    rules_loaded        INTEGER,
+    rules_failed        INTEGER,
+    rules_skipped       INTEGER,
+    engine_last_reload  TEXT,
+    alerts_total        INTEGER,            -- 引擎累计告警（detect.alert）
+    alerts_suppressed   INTEGER,            -- 被 threshold 压制的条数
+    raw_json            TEXT    NOT NULL,
+    received_at         TEXT                -- 入库墙钟，判断快照新鲜度用
+);
+
+CREATE INDEX IF NOT EXISTS idx_engine_stats_ts ON engine_stats (ts_epoch);
+
 -- 读取位置：与事件写入放在同一事务里提交。
 -- 这是"行已入库 <=> offset 已前进"的原子保证，单独一个 offset 文件做不到。
 CREATE TABLE IF NOT EXISTS collector_state (
@@ -130,6 +161,37 @@ ON CONFLICT(shard) DO UPDATE SET
     offset     = excluded.offset,
     updated_at = excluded.updated_at
 """
+
+
+# 引擎统计快照的列顺序（stats 表独立维护，不复用 events.COLUMNS）
+ENGINE_STATS_COLUMNS: tuple[str, ...] = (
+    "fingerprint",
+    "timestamp",
+    "ts_utc",
+    "ts_epoch",
+    "uptime",
+    "kernel_packets",
+    "kernel_drops",
+    "kernel_ifdrops",
+    "capture_errors",
+    "decoder_pkts",
+    "decoder_bytes",
+    "flow_total",
+    "flow_active",
+    "rules_loaded",
+    "rules_failed",
+    "rules_skipped",
+    "engine_last_reload",
+    "alerts_total",
+    "alerts_suppressed",
+    "raw_json",
+    "received_at",
+)
+
+INSERT_ENGINE_STATS_SQL = (
+    f"INSERT OR IGNORE INTO engine_stats ({', '.join(ENGINE_STATS_COLUMNS)}) "
+    f"VALUES ({', '.join('?' for _ in ENGINE_STATS_COLUMNS)})"
+)
 
 
 def connect(db_path: str, *, writable: bool = True) -> sqlite3.Connection:
@@ -238,8 +300,14 @@ def write_batch(
     inode: int,
     offset: int,
     rows: Sequence[dict],
+    stats: Sequence[dict] = (),
 ) -> int:
-    """一个事务内写入一批事件并推进 offset，返回本次真正新增的行数。
+    """一个事务内写入一批事件（+ 同批的 stats 快照）并推进 offset，返回新增事件行数。
+
+    stats 与事件同事务的原因：两者来自同一段字节流，offset 一起前进；
+    若 stats 单独提交，kill -9 落在两步之间就会出现"offset 前进了但快照没入库"，
+    而这种缺失在面板上表现为"丢了一分钟指标"，排查时极难对上号。
+    快照用 INSERT OR IGNORE + fingerprint 唯一索引，重复重读不会翻倍。
 
     为什么把 offset 放在这里而不是交给调用方再单独写：
     一旦两步分开，kill -9 恰好落在中间就会出现"行入库了 offset 没动"（重启重复）
@@ -258,6 +326,17 @@ def write_batch(
                 [_row_values(row, batch_received_at) for row in rows],
             )
             inserted = conn.total_changes - before
+        if stats:
+            conn.executemany(
+                INSERT_ENGINE_STATS_SQL,
+                [
+                    tuple(
+                        batch_received_at if col == "received_at" else stat.get(col)
+                        for col in ENGINE_STATS_COLUMNS
+                    )
+                    for stat in stats
+                ],
+            )
         conn.execute(
             UPSERT_STATE_SQL,
             (shard, inode, offset, datetime.now(timezone.utc).isoformat()),

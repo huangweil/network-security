@@ -9,8 +9,16 @@
 from __future__ import annotations
 
 import json
+import socket
 import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+import pytest
+import uvicorn
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -81,6 +89,57 @@ def make_alert(
     obj["pcap_cnt"] = idx + 1
     obj["alert"] = alert
     return obj
+
+
+def make_stats(
+    idx: int,
+    *,
+    timestamp: str | None = None,
+    uptime: int = 0,
+    kernel_packets: int = 0,
+    kernel_drops: int = 0,
+    decoder_pkts: int = 0,
+    alerts: int = 0,
+    suppressed: int = 0,
+    rules_loaded: int = 6,
+    rules_failed: int = 0,
+    rules_skipped: int = 3,
+    last_reload: str = "2026-12-07T10:00:00.000000+0000",
+) -> dict:
+    """一条 stats 事件，字段逐项对齐真实 out/eve.json 的 stats 样本。
+
+    注意真实样本里的几个"坑"：
+      - detect.engines 是数组，规则条数在 engines[0] 里，不在 detect 顶层；
+      - capture 在 pcap 文件模式下可能整段缺失（这里用参数控制，默认给全）；
+      - stats 里**没有**规则加载耗时字段，只有 rules_loaded/last_reload。
+    """
+    return {
+        "timestamp": timestamp or _ts(idx),
+        "event_type": "stats",
+        "stats": {
+            "uptime": uptime,
+            "capture": {
+                "kernel_packets": kernel_packets,
+                "kernel_drops": kernel_drops,
+                "errors": 0,
+            },
+            "decoder": {"pkts": decoder_pkts, "bytes": decoder_pkts * 60},
+            "flow": {"total": idx, "active": 1},
+            "detect": {
+                "alert": alerts,
+                "alerts_suppressed": suppressed,
+                "engines": [
+                    {
+                        "id": 0,
+                        "last_reload": last_reload,
+                        "rules_loaded": rules_loaded,
+                        "rules_failed": rules_failed,
+                        "rules_skipped": rules_skipped,
+                    }
+                ],
+            },
+        },
+    }
 
 
 def make_dns(idx: int, *, qtype: str = "query") -> dict:
@@ -203,3 +262,59 @@ def write_lines(
                 obj = make_event(i, kind)
             fh.write(make_line(obj) + "\n")
     return count
+
+# ---------------------------------------------------------------- 接口层测试公共件
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_ready(base: str, timeout: float = 15.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(f"{base}/health", timeout=1):
+                return
+        except (urllib.error.URLError, ConnectionError):
+            time.sleep(0.05)
+    raise RuntimeError(f"uvicorn 未在 {timeout}s 内就绪")
+
+
+def http_json(base: str, path: str, method: str = "GET", body: dict | None = None,
+              headers: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode() if body is not None else None
+    merged = {"Content-Type": "application/json"} if body is not None else {}
+    merged.update(headers or {})
+    req = urllib.request.Request(base + path, data=data, method=method, headers=merged)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+@pytest.fixture()
+def api_server(tmp_path, monkeypatch):
+    """真实 uvicorn + 空临时库；用例自己往库里造数（库按请求打开，先起服务后造数没问题）。
+
+    为什么起真服务而不是调函数：状态码、header、响应序列化都是接口契约的一部分，
+    直接调函数会把这些层跳过，等于没测。
+    """
+    db_path = tmp_path / "td.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    from app.main import app as fastapi_app
+
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+    server = uvicorn.Server(
+        uvicorn.Config(fastapi_app, host="127.0.0.1", port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    wait_ready(base)
+    try:
+        yield {"base": base, "db_path": db_path}
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)

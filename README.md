@@ -58,6 +58,8 @@ pcap / 在线网卡
   带命中次数、首末时间、原始告警 ID 列表；不同 sid 永不合并；列表可切回原始逐条
 - [x] 处置流转（M10/E2）：new ⇄ 已确认 / 误报 / 忽略，组级写入 + `alert_audit` 审计
   （操作人、时间、前后状态、影响条数），详情页可操作，列表可按状态筛选
+- [x] 引擎可观测（M10/E3）：`#/engine` 面板展示运行状态、丢包计数、告警吞吐（来自 eve.json 的 `stats` 事件）
+  与规则加载耗时（`make engine-cost` 冷启动 `suricata -T` 实测，stats 里没有该字段）
 - [ ] 事件串联 / 登录鉴权（M11–M12）——未做
 
 ## 自研规则与场景样本（M6 规则 / M7 样本）
@@ -150,6 +152,7 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 | GET | `/api/alerts/{id}` | 详情（含 `rule` / `eve` / `related_flow` / `group` / `audit`） |
 | POST | `/api/alerts/{id}/status` | 处置流转（body `{"status": "...", "note": "..."}`，请求头 `X-Operator`），改整组并写审计 |
 | GET | `/api/aggregation` | 聚合口径去重率：`raw_alerts` / `groups` / `merged_count` / `reduction_rate` |
+| GET | `/api/engine/status` | 引擎状态：`engine`（运行状态/快照年龄）、`capture`（丢包）、`alerts`（吞吐）、`rules.load`（加载耗时） |
 | GET | `/api/stats` | 趋势与 Top N（`start/end/bucket/top_n`） |
 | GET | `/api/rules` | 规则列表与启停状态 |
 | POST | `/api/rules/{sid}/toggle` | 启停规则（可选 body `{"enabled": bool}`，请求头 `X-Operator`） |
@@ -166,6 +169,8 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 - `FRONTEND_DIR` / `FRONTEND_VENDOR_DIR`：静态资源目录
 - `POLL_INTERVAL_SEC` / `COLLECTOR_BATCH_BYTES`：采集器参数
 - `DEDUP_WINDOW_SEC`：告警聚合窗口（秒，默认 60，上限 86400）；相邻两条间隔 ≤ N 才并入同一组
+- `ENGINE_META_PATH`：规则加载耗时实测文件（默认容器内 `/var/log/suricata/rules_load.json`，
+  即仓库 `out/rules_load.json`；由 `make engine-cost` 生成，缺失时面板显示"未测量"）
 
 ## 已知限制
 
@@ -176,20 +181,24 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
    不是"谁有权操作"，鉴权随 M11 补。
 4. **聚合是查询时计算**：同一份数据换窗口 N 就换分组，不做物化；大库（百万行级）的聚合查询性能未压测，
    当前规模（10 万行内）实测可用。组状态取"组内最近一次处置"，组内混排状态会标 `status_mixed`。
-5. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
+5. **规则加载耗时是"实测"不是"引擎自报"**：eve.json 的 `stats` 只有 `rules_loaded/last_reload`，
+   没有耗时字段；面板上的数值来自 `suricata -T` 冷启动计时（含容器 exec 开销，偏大），
+   不含热重载；未跑 `make engine-cost` 时显示"—"。pcap 回放模式下 `stats.capture` 可能缺失，
+   丢包显示"—"而不是 0；多次引擎运行混在一份 eve.json 里时，差分类速率会判为不可比（显示"—"）。
+6. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
    静态资源是只读挂载，改前端刷新即可。
-6. **评测口径有限**：M9 只跑 6 个自造样本、9 条期望；没有真实流量、没有告警聚合，
+7. **评测口径有限**：M9 只跑 6 个自造样本、9 条期望；没有真实流量、没有告警聚合，
    Precision 按告警条数算会被"逐请求告警"自然压低，不代表线上误报率。指标只从 `validation/report.json` 读；
    聚合口径的去重率（`/api/aggregation`）是另一套统计，不参与评测指标。
-7. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
+8. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
    拿内网源打它只能得到结构性漏报，故不伪造命中，补样本放 M10，评测里也不计该规则指标。
-8. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
+9. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
    （同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发，M7 复核仍如此）；稳定的是"不足阈值 0 条、达标窗口内 1 条"。
    文档只承诺条数与命中的 sid，不承诺逐字节一致的时间戳。
-9. **同源高密度流量可能"计数打亮"**：M7 实测单源 180 条 HTTP 会话会让 1000001 偶发误报
+10. **同源高密度流量可能"计数打亮"**：M7 实测单源 180 条 HTTP 会话会让 1000001 偶发误报
    （按包时间算远低于阈值），属 `threshold` 离线回放的计数压缩问题。样本侧已用"多源分散"规避，
    规则侧未改；真实线上高密度同源流量仍需按此风险看待。
-10. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
+11. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
    不能代表完整 SSH 爆破行为（解析器也未启用 ssh app-layer）。
 
 ## 目录

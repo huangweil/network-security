@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Sequence
 
+from . import db
+
 # 处置状态枚举：与 db.SCHEMA 的注释保持一致，供接口层校验
 ALERT_STATUSES: tuple[str, ...] = ("new", "confirmed", "false_positive", "ignored")
 
@@ -605,6 +607,161 @@ def group_audit(
         [*ids, limit],
     )
     return _rows(cursor, cursor.fetchall())
+
+
+# ================================================================ 引擎可观测（M10/E3）
+#
+# 数据来源只有两处，不编造：
+#   1) engine_stats 表（eve.json 的 stats 事件，采集器写入）；
+#   2) events 表里已入库的 alert 行（算"告警吞吐"的入库口径）。
+# "规则加载耗时"不在 stats 里，由 API 侧读实测文件合并，见 api.get_engine_status。
+
+# 快照"新鲜度"阈值下限：stats 默认 8 秒一条，3 个周期没更新就该提示 stale；
+# 但离线回放时可能只有一两条快照，阈值太紧会一直显示"引擎离线"，故设 30 秒下限。
+ENGINE_STALE_MIN_SEC = 30
+
+
+def _stat_row(cursor: sqlite3.Cursor, row: Sequence[Any]) -> dict:
+    return dict(zip([item[0] for item in cursor.description], row))
+
+
+def engine_status(
+    conn: sqlite3.Connection,
+    *,
+    now: float,
+    alert_window_sec: int = 300,
+) -> dict:
+    """引擎状态面板的数据：运行状态、丢包、告警吞吐，全部来自真实快照。
+
+    速率口径：
+      - 包速率 / 引擎告警速率 = 相邻两条快照的增量 ÷ 两条快照的时间差
+        （stats 是累计值，只有两条才能算速率）；时间差为 0 时返回 None 而不是 0，
+        避免"离线回放的 uptime 恒为 0"被误读成"没流量"。
+      - 告警吞吐的面板主口径用"最近 N 秒入库的 alert 条数 / N"（按 received_at 墙钟），
+        因为它和用户在前端看到的告警列表是同一份数据；引擎累计值作为附注。
+    """
+    cursor = conn.execute(
+        f"SELECT {', '.join(db.ENGINE_STATS_COLUMNS)} FROM engine_stats"
+        " ORDER BY ts_epoch DESC, id DESC LIMIT 2"
+    )
+    rows = [_stat_row(cursor, row) for row in cursor.fetchall()]
+    latest = rows[0] if rows else None
+    previous = rows[1] if len(rows) > 1 else None
+
+    if latest is None:
+        return {
+            "engine": {"state": "no_data", "last_seen": None, "stats_age_sec": None},
+            "rules": {"loaded": None, "failed": None, "skipped": None, "last_reload": None},
+            "capture": {"packets": None, "drops": None, "ifdrops": None, "errors": None,
+                        "drop_rate": None},
+            "alerts": {"throughput_per_sec": _ingest_throughput(conn, now, alert_window_sec),
+                        "window_sec": alert_window_sec, "count_in_window": None,
+                        "engine_total": None, "suppressed": None},
+            "packets_per_sec": None,
+            "flow": {"total": None, "active": None},
+            "decoder": {"pkts": None, "bytes": None},
+            "stats_age_sec": None,
+        }
+
+    # 快照时间用 ts_epoch；eve 的 stats 用引擎墙钟，离线回放下也是真实时间
+    last_seen_epoch = latest.get("ts_epoch")
+    age = None if last_seen_epoch is None else max(0.0, now - float(last_seen_epoch))
+    interval = None
+    if previous and last_seen_epoch is not None and previous.get("ts_epoch") is not None:
+        delta = float(last_seen_epoch) - float(previous["ts_epoch"])
+        if delta > 0:
+            interval = delta
+    stale_after = max(ENGINE_STALE_MIN_SEC, (interval or 0) * 3)
+    state = "running" if age is not None and age <= stale_after else "stale"
+
+    def _delta(key: str) -> float | None:
+        """相邻两快照的累计值增量 ÷ 时间差。
+
+        计数器变小说明"换了一次引擎运行"（如回放与在线共用同一份 eve.json，
+        或者容器重启后累计值归零）。这时算出来的是负速率，没有任何意义，
+        所以直接返回 None（面板显示"—"），而不是把 -201 包/秒 摆在屏幕上。
+        """
+        if not previous or interval is None:
+            return None
+        current, prior = latest.get(key), previous.get(key)
+        if current is None or prior is None:
+            return None
+        current_value, prior_value = float(current), float(prior)
+        if current_value < prior_value:
+            return None
+        return (current_value - prior_value) / interval
+
+    packets = latest.get("kernel_packets")
+    drops = latest.get("kernel_drops")
+    drop_rate = None
+    if packets and drops is not None:
+        # 只有 kernel_packets > 0 时才算比例：pcap 回放模式下该值为 0，
+        # 算成 0.0% 会让人误以为"在线抓包零丢包"
+        drop_rate = round(float(drops) / float(packets), 6)
+    elif packets == 0 and drops is not None:
+        drop_rate = 0.0 if drops == 0 else None
+
+    window_start = datetime.fromtimestamp(
+        now - alert_window_sec, timezone.utc
+    ).isoformat(timespec="milliseconds")
+    count_in_window = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'alert' AND received_at >= ?",
+            (window_start,),
+        ).fetchone()[0]
+    )
+    ingest_rate = round(count_in_window / alert_window_sec, 4)
+
+    return {
+        "engine": {
+            "state": state,
+            "last_seen": latest.get("ts_utc") or latest.get("timestamp"),
+            "stats_age_sec": None if age is None else round(age, 1),
+            "stats_interval_sec": None if interval is None else round(interval, 1),
+            "uptime_sec": latest.get("uptime"),
+            "received_at": latest.get("received_at"),
+        },
+        "rules": {
+            "loaded": latest.get("rules_loaded"),
+            "failed": latest.get("rules_failed"),
+            "skipped": latest.get("rules_skipped"),
+            "last_reload": latest.get("engine_last_reload"),
+        },
+        "capture": {
+            "packets": packets,
+            "drops": drops,
+            "ifdrops": latest.get("kernel_ifdrops"),
+            "errors": latest.get("capture_errors"),
+            "drop_rate": drop_rate,
+        },
+        "alerts": {
+            "throughput_per_sec": ingest_rate,
+            "window_sec": alert_window_sec,
+            "count_in_window": count_in_window,
+            "engine_total": latest.get("alerts_total"),
+            "suppressed": latest.get("alerts_suppressed"),
+            "engine_rate_per_sec": _delta("alerts_total"),
+        },
+        "packets_per_sec": _delta("decoder_pkts"),
+        "flow": {"total": latest.get("flow_total"), "active": latest.get("flow_active")},
+        "decoder": {"pkts": latest.get("decoder_pkts"), "bytes": latest.get("decoder_bytes")},
+        "stats_age_sec": None if age is None else round(age, 1),
+        "raw": latest.get("raw_json"),
+    }
+
+
+def _ingest_throughput(conn: sqlite3.Connection, now: float, window_sec: int) -> float:
+    """最近 window_sec 内入库的 alert 条数 ÷ 窗口长度（条/秒）。
+
+    no_data 分支也要这个数字：引擎没上报快照时，"库里有告警"仍然是事实，
+    面板不该整块变空。
+    """
+    start = now - window_sec
+    count = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE event_type = 'alert' AND received_at >= ?",
+        (datetime.fromtimestamp(start, timezone.utc).isoformat(timespec="milliseconds"),),
+    ).fetchone()[0]
+    return round(int(count) / window_sec, 4)
 
 
 def aggregation_summary(

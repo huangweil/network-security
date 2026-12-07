@@ -102,6 +102,8 @@ export const api = {
       signal,
     }),
   aggregation: (params, signal) => request("/aggregation", { params, signal }),
+  // 引擎可观测（M10/E3）：/api/engine/status 一次返回运行状态+丢包+吞吐+规则加载耗时
+  engineStatus: (params, signal) => request("/engine/status", { params, signal }),
   stats: (params, signal) => request("/stats", { params, signal }),
   rules: (signal) => request("/rules", { signal }),
   toggleRule: (sid, enabled, operator, signal) =>

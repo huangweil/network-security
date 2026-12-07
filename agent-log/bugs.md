@@ -325,3 +325,15 @@
 - **没发现会怎样**：会误判"处置接口写坏了"去改后端代码，甚至给 Body 放宽校验，
   而真正的问题是命令行转义——B18（PowerShell 拆坏多行 `python -c`）是同一类错误的另一面。
 
+
+## B26（M10/E3）· 混入两次引擎运行的快照，算出了 -201 包/秒
+
+- **怎么发现**：把在线 `out/eve.json` 与回放 `out/replay_e3/eve.json` 合成一份喂给采集器后，
+  `/api/engine/status` 返回 `packets_per_sec = -201.31`、`engine_rate_per_sec = -0.1357`。
+- **怎么验证**：两条快照按 ts_epoch 排序取到的是"在线（uptime 3600+、包数 900）"和
+  "回放（uptime 0、包数 10）"，累计值回退 → 差值除以 8 秒就是负数。
+  真实场景里"回放 + 在线共用一份 eve.json"完全可能发生，所以这不是测试造出来的极端值。
+- **怎么修**：`_delta()` 里只要 `current < prior` 就返回 None（面板显示"—"），
+  并补 `test_engine_status_rejects_negative_rate_on_counter_reset` 固化。
+- **没发现会怎样**：面板上出现"负包速率"，运维第一反应是"这系统算错了"，从此不信面板上的所有数字；
+  更糟的是可能被解释成"引擎在回收包"这种不存在的现象。

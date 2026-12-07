@@ -1145,3 +1145,25 @@ details.fold[open] > summary::before {
   width: 14px;
   height: 14px;
 }
+
+/* ===== M10/E3 引擎状态面板 ===== */
+/* KPI 单位（ms / 包 / 条每秒）：比主数字小两号，避免"266.1MS"这种读法 */
+.kpi .value .unit {
+  margin-left: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+/* 丢包 > 0 时把数字染成警示色：0 是常态，非 0 必须一眼看见 */
+.kpi.warn .value {
+  color: var(--warn);
+}
+
+/* 没有数据时（如规则加载耗时未测量）整卡降饱和，不假装"正常" */
+.kpi.muted {
+  border-style: dashed;
+}
+
+.kpi.muted .value {
+  color: var(--text-2);
+}

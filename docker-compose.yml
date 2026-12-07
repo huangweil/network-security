@@ -68,6 +68,8 @@ services:
       EVE_PATH: "${EVE_PATH:-/var/log/suricata/eve.json}"
       DB_PATH: "${DB_PATH:-/data/td.db}"
       DEDUP_WINDOW_SEC: "${DEDUP_WINDOW_SEC:-60}"
+      # 规则加载耗时实测文件（M10/E3）：out/ 与宿主共享，宿主机 default 路径见 settings
+      ENGINE_META_PATH: "${ENGINE_META_PATH:-/var/log/suricata/rules_load.json}"
       POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-1}"
       TZ: "${TZ:-UTC}"
       # 规则管理（F4）：路径必须与引擎看到的同一份目录，否则"改了不生效"

@@ -14,6 +14,7 @@ import { renderAlerts } from "./views/alerts.js";
 import { renderDetail } from "./views/detail.js";
 import { disposeStatsChart, renderStats } from "./views/stats.js";
 import { renderRules } from "./views/rules.js";
+import { disposeEngine, renderEngine } from "./views/engine.js";
 
 const ROUTES = [
   { pattern: "/alerts", nav: "/alerts", view: renderAlerts },
@@ -21,11 +22,14 @@ const ROUTES = [
   // leave：离开总览页时销毁 ECharts 实例，否则每次进出都会叠加一个 canvas 与监听器
   { pattern: "/stats", nav: "/stats", view: renderStats, leave: disposeStatsChart },
   { pattern: "/rules", nav: "/rules", view: renderRules },
+  // 引擎状态面板：leave 停掉 15s 轮询与在途请求，避免离开页面后还在后台打接口
+  { pattern: "/engine", nav: "/engine", view: renderEngine, leave: disposeEngine },
 ];
 
 const NAV_ITEMS = [
   { path: "/alerts", label: "告警列表" },
   { path: "/stats", label: "总览" },
+  { path: "/engine", label: "引擎状态" },
   { path: "/rules", label: "规则管理" },
 ];
 

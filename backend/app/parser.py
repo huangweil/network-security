@@ -28,8 +28,10 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger("td.collector.parser")
 
-# 五类事件统一入库；stats 这类统计事件没有五元组，前端也用不上，跳过。
+# 五类事件统一入库到 events 表；stats 没有五元组，走独立的 engine_stats 表
+# （M10/E3 引擎可观测：运行状态、丢包、规则加载、告警吞吐都从 stats 事件取）。
 SUPPORTED_EVENT_TYPES = frozenset({"alert", "flow", "dns", "http", "tls"})
+STATS_EVENT_TYPE = "stats"
 
 _TS_FORMATS = ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z")
 
@@ -131,6 +133,78 @@ def _alert_fields(alert) -> dict:
         "severity": alert.get("severity"),
         # payload 只有 alert 有语义；dns/http/tls 事件不存在 alert.payload
         "payload": extract_payload(alert),
+    }
+
+
+def _as_int(value) -> int | None:
+    """stats 里的数字一律按整数落库；缺失/非法存 None，不写 0。
+
+    为什么区分 None 与 0：`kernel_drops: 0` 是"确实没丢包"，
+    字段缺失是"这个引擎/运行模式不提供该指标"。把两者都写成 0 会让面板
+    理直气壮地显示"零丢包"，而实际只是没数据。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(float(value))
+        except ValueError:
+            return None
+    return None
+
+
+def parse_stats(raw: bytes) -> dict | None:
+    """解析 stats 事件 → engine_stats 行；非 stats 事件返回 None。
+
+    字段全部取自真实 `out/eve.json` 的 stats 样例（2026-12-07 在线抓包产出），
+    不按印象补字段。真实结构：
+      stats.uptime                          引擎运行秒数（pcap 单次回放时恒为 0）
+      stats.capture{kernel_packets,kernel_drops,errors,afpacket{...}}
+                                            抓包层计数（pcap 文件模式下可能整段缺失）
+      stats.decoder{pkts,bytes,...}          解码包数/字节
+      stats.flow{total,active,...}           流表
+      stats.detect{alert,alerts_suppressed,engines[{id,last_reload,rules_loaded,...}]}
+                                            检测层：累计告警、被阈值压制的条数、各 engine 的规则加载情况
+    注意：**stats 事件里没有"规则加载耗时"**，只有 rules_loaded/last_reload。
+    耗时由 `validation/measure_rules_load.py` 冷启动 `suricata -T` 实测后落盘，
+    由 API 合并进响应（见 docs/自验报告.md）。
+    """
+    obj = json.loads(raw)
+    if obj.get("event_type") != STATS_EVENT_TYPE:
+        return None
+
+    stats = obj.get("stats") if isinstance(obj.get("stats"), dict) else {}
+    capture = stats.get("capture") if isinstance(stats.get("capture"), dict) else {}
+    decoder = stats.get("decoder") if isinstance(stats.get("decoder"), dict) else {}
+    flow = stats.get("flow") if isinstance(stats.get("flow"), dict) else {}
+    detect = stats.get("detect") if isinstance(stats.get("detect"), dict) else {}
+    engines = detect.get("engines") if isinstance(detect.get("engines"), list) else []
+    engine = engines[0] if engines and isinstance(engines[0], dict) else {}
+
+    ts = obj.get("timestamp")
+    return {
+        "fingerprint": fingerprint(raw),
+        "timestamp": ts or "",
+        "ts_utc": to_utc(ts),
+        "ts_epoch": to_epoch(ts),
+        "uptime": _as_int(stats.get("uptime")),
+        "kernel_packets": _as_int(capture.get("kernel_packets")),
+        "kernel_drops": _as_int(capture.get("kernel_drops")),
+        "kernel_ifdrops": _as_int(capture.get("kernel_ifdrops")),
+        "capture_errors": _as_int(capture.get("errors")),
+        "decoder_pkts": _as_int(decoder.get("pkts")),
+        "decoder_bytes": _as_int(decoder.get("bytes")),
+        "flow_total": _as_int(flow.get("total")),
+        "flow_active": _as_int(flow.get("active")),
+        "rules_loaded": _as_int(engine.get("rules_loaded")),
+        "rules_failed": _as_int(engine.get("rules_failed")),
+        "rules_skipped": _as_int(engine.get("rules_skipped")),
+        "engine_last_reload": engine.get("last_reload"),
+        "alerts_total": _as_int(detect.get("alert")),
+        "alerts_suppressed": _as_int(detect.get("alerts_suppressed")),
+        "raw_json": raw.decode("utf-8", errors="replace"),
     }
 
 

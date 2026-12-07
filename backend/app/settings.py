@@ -71,6 +71,17 @@ def aggregate_window() -> int:
     return value
 
 
+def engine_meta_path() -> str:
+    """规则加载耗时的实测结果文件（`validation/measure_rules_load.py` 产出）。
+
+    为什么用文件而不是库表：这个数字来自"宿主侧冷启动 `suricata -T` 计时"，
+    与 stats 事件无关（stats 里只有 rules_loaded / last_reload，没有耗时）。
+    宿主机默认写 out/rules_load.json；容器内由 compose 指向只读挂载的
+    /var/log/suricata/rules_load.json（与 out/ 同一个目录）。
+    """
+    return _env("ENGINE_META_PATH", str(REPO_ROOT / "out" / "rules_load.json"))
+
+
 def frontend_dir() -> str:
     """前端源码目录（index.html / app.js / views / lib）。
 

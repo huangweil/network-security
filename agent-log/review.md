@@ -174,3 +174,57 @@
 3. **负样本覆盖面有限**：只覆盖 80/443/53 的正常模式，未覆盖 22 端口正常运维、4444 正常服务（M10）。
 4. **样本间不重叠**：能隔离单场景，测不到并发关联（M10）。
 5. **仍无 ground truth**：M8 才写 `validation/ground_truth/*.json`，本次不声称任何 Recall/FP。
+
+---
+
+# M9（自动化评测）审查
+
+审查对象：`validation/run_validation.py`、`validation/report.json`、`validation/report.md`、
+`validation/ground_truth/*.json`（`max_count` 与区间下界）、`backend/app/db.py`（`received_at`）。
+
+## 正确性
+
+| # | 检查项 | 结论 | 证据 |
+|---|---|---|---|
+| 1 | 命中口径 = sid + 五元组 + 目的端口区间 + 时间窗 + 协议 | ✅ | `alert_matches()` 逐项比较；时间窗闭区间 |
+| 2 | 每条告警最多归属一条期望 | ✅ | 先到先得分配，避免重复计数 |
+| 3 | 期望写错只表现为漏报，不崩脚本 | ✅ | sid 9999999 实验：FAIL、FN=1、真实告警进 FP、退出码 0 |
+| 4 | 负样本任何告警都计 FP | ✅ | `benign=true` 时期望为空，所有告警落入 unmatched |
+| 5 | 每场景 P/R/F1 都在 | ✅ | `report.md` 场景表与 `report.json` `scenarios[].{precision,recall_*,f1}` |
+| 6 | md 数字与 json 一致 | ✅ | md 由 `render_markdown(report)` 渲染同一 dict |
+| 7 | 指标不写死 | ✅ | 无任何硬编码 TP/Recall；`report.json` 每次重算 |
+| 8 | 重复告警口径有开关、有记录 | ✅ | `--repeats-as-fp` / `totals.repeats_as_fp`；上界来自 GT `max_count` |
+| 9 | FN=0 时仍列出已知缺陷 | ✅ | 第 6 节按场景渲染 `known_limitations`，空列表时明确判为缺陷 |
+| 10 | 字段缺失/端口区间颠倒时给出文件名与下标 | ✅ | `load_ground_truth()` 前置校验，报错可定位 |
+
+## 数据与可复现
+
+| # | 检查项 | 结论 | 证据 |
+|---|---|---|---|
+| 11 | 从零可跑（评测库每次重建） | ✅ | `reset_eval_db()` 删 db/-wal/-shm；`make validate` 直接跑通 |
+| 12 | 样本缺失时给出可照做的提示 | ✅ | 缺 pcap → 提示 `python data/gen_pcap.py`；缺 GT → 提示先写期望 |
+| 13 | 采集链路真实（同一份 collector 代码） | ✅ | `python -m app.collector --once` + `app.parser`/`app.db`，独立库 |
+| 14 | 不污染线上数据 | ✅ | 写 `validation/.tmp/td_eval.db`，不碰 `db-data` 卷里的 `td.db` |
+| 15 | 评测后恢复环境 | ✅ | 评测前记录 running 服务，结束后 `docker compose start`；本次实测三容器均恢复 running |
+| 16 | 重复跑结果稳定 | ✅ | 连续 3 次全量：6/6 PASS；阈值类条数在 GT 区间内浮动并已登记 |
+| 17 | 临时库不入库 | ✅ | `.gitignore` 加 `validation/.tmp/`；`report.json`/`report.md` 入库作为证据 |
+| 18 | 仅标准库依赖 | ✅ | 无 scapy/pytest/requests；外部只有 docker compose CLI |
+
+## 安全与工程
+
+| # | 检查项 | 结论 | 证据 |
+|---|---|---|---|
+| 19 | 无 `shell=True`/`os.system`/`eval`/`exec` | ✅ | 全部走 `subprocess.run(list)`；无字符串拼命令 |
+| 20 | SQL 只读且参数化 | ✅ | 唯一查询 `SELECT ... WHERE event_type='alert' AND id > ?`，参数绑定 |
+| 21 | 无密钥/凭据 | ✅ | 脚本只调本机 docker compose，不连外部服务 |
+| 22 | 删除操作范围受控 | ✅ | 只删 `validation/.tmp/td_eval.db*` 与容器内 `eve.json/fast.log` |
+| 23 | 时延有字段支撑 | ✅ | `events.received_at` 批次打点；老库迁移补列不回填假时间 |
+| 24 | 后端回归未破坏 | ✅ | 加列后 `pytest backend/tests -q` → 48 passed |
+
+## 遗留风险
+
+1. **采样偏差**：6 个自造场景 / 9 条期望，F1=1.0 不代表线上效果；真实流量分布未覆盖。
+2. **无聚合**：precision 按告警条数，逐请求告警会天然压低它；M10 聚合后需重新定义口径。
+3. **1000002 不参与指标**：报告只登记缺陷，不给该规则任何召回数字。
+4. **时延含容器启动**："回放墙钟→入库"里混着 `docker compose run` 的开销，不是引擎处理时延。
+5. **阈值条数只能区间表达**：单次回放的条数不可作为精确答案（B19）。

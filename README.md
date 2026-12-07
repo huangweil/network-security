@@ -2,9 +2,9 @@
 
 基于 Suricata 的流量威胁检测系统（B/S）：pcap 回放 → 引擎出 `eve.json` → 采集器归一入库 → FastAPI → Web 界面研判。
 
-当前进度：**M0–M7 已完成**（骨架 / 引擎 / 采集 / 解析 / 查询接口 / Web 界面 / 自研规则与场景样本 / 规模化流量样本），
-M8 ground truth、M9 评测与 M10–M12 仍在进行。
-未完成部分不做任何指标承诺，`validation/report.json` 尚不存在。
+当前进度：**M0–M9 已完成**（骨架 / 引擎 / 采集 / 解析 / 查询接口 / Web 界面 / 自研规则与场景样本 /
+规模化流量样本 / ground truth / 自动化评测），M10–M12 仍在进行。
+检测指标只从 `validation/report.json` 读取（`report.md` 由它渲染），本文档不摘抄数字，避免两处口径打架。
 
 ## 快速开始
 
@@ -48,7 +48,10 @@ pcap / 在线网卡
   每条规则在 `rules/README.md` 写清检测内容、设计依据、已知绕过与变异失效场景
 - [x] 场景样本（M7）：`python data/gen_pcap.py` 生成 **6 个**固定时间戳、可重跑的 pcap
   （5 攻击 + 1 正常基线），每个 1000–50000 包，两次运行 SHA256 一致
-- [ ] ground truth 与评测指标（M8–M9）：`validation/ground_truth/`、`report.json` 仍未落地，不写 Recall/FP 数字
+- [x] ground truth（M8）：`validation/ground_truth/*.json` 共 6 份，逐条写 sid / 五元组 / 目的端口区间 /
+  时间窗 / min_count / max_count，负样本 `expected_alerts` 为空
+- [x] 评测（M9）：`make validate` 一条命令完成「回放 → 采集 → 比对 → 写报告」，
+  产出 `validation/report.json` 与 `validation/report.md`（每场景 P/R/F1、总体指标、误报明细、时延、去重率）
 - [ ] 告警聚合/处置流转/事件串联/登录鉴权（M10–M12）——未做
 
 ## 自研规则与场景样本（M6 规则 / M7 样本）
@@ -79,6 +82,29 @@ docker compose run --rm suricata -r /data/sqli_http.pcap -l /var/log/suricata -c
 每条规则的实测 sid/条数、SQLi 变体矩阵、阈值边界与变异失效预判，见
 `rules/README.md`、`validation/predictions.md`；样本清单与已知缺口见 `data/README.md`；
 M7 的包数 / SHA256 双跑一致 / 逐文件回放记录见 `docs/自验报告.md` 的 M7 小节。
+
+## 评测（M9）
+
+```bash
+make validate                                    # Windows 若无 make：python validation/run_validation.py
+make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
+```
+
+一条命令做四件事：逐个 pcap 离线回放 → 采集器入库 → 与 `validation/ground_truth/*.json` 比对 →
+同时写出 `validation/report.json` 与 `validation/report.md`（md 只渲染 json，不重算数字）。
+
+判定口径（细节见 `report.md` 的"口径与假设"）：
+
+- **命中**：sid 相符 + 源/目的 IP 相符 + `dest_port` 落在 `dst_port_range` + 时间落在 `window`（闭区间）+ 协议一致；
+- **漏报（FN）**：某条期望的命中条数 < `min_count`，按期望条计；
+- **误报（FP）**：不匹配任何期望的告警、负样本的任何告警、以及重复告警超出 `max_count` 的部分
+  （后者默认计 FP，可用 `--no-repeats-as-fp` 关闭，报告会记录口径）；
+- **时延**：给两个口径——"包时间→入库"（含 pcap 自身历史偏移，离线回放必然很大）与
+  "回放墙钟→入库"（真实处理时延）；起点优先用 eve 的 `flow.start`；
+- **去重率**：原始 alert 行数 vs SQLite 新增行数，采集器按整行 sha1 去重，不做业务层聚合（M10）。
+
+已知口径限制（如实写，不粉饰）：1000002 无样本故不参与指标；无告警聚合；采集器在宿主机以同一份
+`backend/app` 代码运行、写独立库 `validation/.tmp/td_eval.db`，不碰线上 `td.db`。
 
 ## Web 界面说明（M5）
 
@@ -128,10 +154,10 @@ M7 的包数 / SHA256 双跑一致 / 逐文件回放记录见 `docs/自验报告
 3. **处置状态只读**：`status` 恒为 `new`，M10 才提供状态流转接口。
 4. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
    静态资源是只读挂载，改前端刷新即可。
-5. **无 ground truth / 无评测指标**：M7 已把 6 个样本做到 1k–50k 包，但 `validation/ground_truth/*.json`
-   与 `report.json` 仍是 M8/M9 的工作；README 不写任何 Recall/FP 数字。
+5. **评测口径有限**：M9 只跑 6 个自造样本、9 条期望；没有真实流量、没有告警聚合，
+   Precision 按告警条数算会被"逐请求告警"自然压低，不代表线上误报率。指标只从 `validation/report.json` 读。
 6. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
-   拿内网源打它只能得到结构性漏报，故不伪造命中，补样本放 M10。
+   拿内网源打它只能得到结构性漏报，故不伪造命中，补样本放 M10，评测里也不计该规则指标。
 7. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
    （同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发，M7 复核仍如此）；稳定的是"不足阈值 0 条、达标窗口内 1 条"。
    文档只承诺条数与命中的 sid，不承诺逐字节一致的时间戳。
@@ -150,6 +176,7 @@ frontend/src/     index.html + styles.css + app.js + lib/ + views/
 frontend/vendor/  vendored ECharts（含许可证与校验和）
 frontend/tests/   node --test 用例 + 真实浏览器验收脚本
 data/             gen_pcap.py 与样本 pcap（pcap 不入库）
+validation/       ground_truth/*.json + run_validation.py + report.json / report.md
 docs/             自验报告
 agent-log/        prompts / decisions / bugs / review 台账
 ```

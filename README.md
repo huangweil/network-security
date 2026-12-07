@@ -2,9 +2,15 @@
 
 基于 Suricata 的流量威胁检测系统（B/S）：pcap 回放 → 引擎出 `eve.json` → 采集器归一入库 → FastAPI → Web 界面研判。
 
-当前进度：**M0–M9 已完成**（骨架 / 引擎 / 采集 / 解析 / 查询接口 / Web 界面 / 自研规则与场景样本 /
-规模化流量样本 / ground truth / 自动化评测），M10–M12 仍在进行。
-检测指标只从 `validation/report.json` 读取（`report.md` 由它渲染），本文档不摘抄数字，避免两处口径打架。
+当前进度：**M0–M10 已交付**（骨架 / 引擎 / 采集 / 解析 / 查询接口 / Web 界面 / 自研规则与场景样本 /
+ground truth / 自动化评测 / 变异测试与告警聚合、处置流转、引擎可观测），M11 安全检查与 M12 文档已收尾。
+未实现项列在「已知缺陷」，不隐藏。
+
+指标口径说明：本文档出现的数字**均摘自 `validation/report.json`**（并注明生成时间），
+`report.md` 由同一个 json 渲染。数字以 json 为准，口径解释以 `report.md` 为准——两者不一致说明是文档过期，重跑 `make validate` 即可校正。
+
+文档索引：`docs/自验报告.md`（逐模块自验 + 总览 + 自查清单）、`docs/worklog.md`（工时与卡点）、
+`agent-log/`（prompts / decisions / bugs / review 四件套）。
 
 ## 快速开始
 
@@ -25,6 +31,62 @@ docker compose up -d           # 采集器追平 eve.json 后，界面即可看�
 
 > Linux/macOS 上可直接用 Makefile：`make up` / `make replay FILE=scan_syn.pcap` / `make test` / `make smoke`。
 > Windows 若未安装 make，用上面等价的 `docker compose` 命令。
+
+**耗时实测**（本机，镜像与构建产物已缓存）：
+`docker compose down -v && docker compose up -d` **1.0 秒**完成，30 秒内 `td-backend` / `td-suricata` 转 `healthy`；
+单个 pcap 回放 `wall_seconds` 约 1.0–1.2 秒，采集器追平 eve.json 约 1–2 秒。
+即"从 pcap 到界面出告警"在**缓存环境下 < 1 分钟**，满足 5 分钟的工程目标。
+首次启动需拉 `jasonish/suricata:7.0` 与构建后端镜像，耗时取决于网络，**未计时**（不写没测过的数字）。
+
+**常见问题**
+
+- **端口被占用**：改 `.env` 里的 `BACKEND_PORT`（默认 8000）。只有后端映射到宿主，引擎不映射端口。
+- **`td-suricata` 一直 `Restarting`**：先看 `docker compose logs suricata`。
+  本镜像自带 entrypoint 会对只读挂载做 `chown` 并 `exit 1`，仓库已用 `entrypoint: ["/usr/bin/suricata"]` 绕过；
+  若自定义镜像 tag，需要重新确认这一条仍然成立（见 `agent-log/bugs.md` B1）。
+- **在线抓包报 `AF_PACKET: Operation not permitted`**：`cap_add: NET_RAW` 对非 root 无效，
+  容器必须以 uid 0 运行（仓库已配置，理由写在 `docker-compose.yml` 注释里，见 B2）。
+- **界面没数据但 `out/eve.json` 有内容**：看 `docker compose logs collector` 的 `offset`。
+  偏移量存在 SQLite 里，**删掉 volume 就会归零，采集器会把 `out/eve.json` 里现存的告警重新灌一遍**（本次验收实测，
+  清库后 150 条历史告警被重灌）。要彻底清空，先停服务再同时清 `out/eve.json` 与卷。
+- **控制台中文乱码**：`eve.json` 与前端资源都是 UTF-8；Windows PowerShell 默认按 GBK 输出，
+  `Get-Content` 显示的乱码不代表文件坏了（用 `read_file` 或显式 `-Encoding UTF8` 复核）。
+
+## 架构
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│ 数据源：data/*.pcap（回放）或网卡（在线，可选）                            │
+└───────────────┬──────────────────────────────────────────────────────────┘
+                ▼
+      ┌───────────────────┐   rules/local.rules（6 条自研，sid 1000001–1000006）
+      │ Suricata 7（IDS） │◀── suricata.yaml（只读挂载）
+      └─────────┬─────────┘
+                │ out/eve.json（append-only，五类事件：alert/flow/dns/http/tls + stats）
+                ▼
+      ┌───────────────────┐        ┌──────────────────────────────┐
+      │ collector（独立进程）│──────▶│ SQLite（命名卷 db-data/td.db）│
+      │ 按行 tail + offset  │        │ events 表 + alert_audit 审计  │
+      └───────────────────┘        └───────────┬──────────────────┘
+                                               ▼
+                                   ┌─────────────────────────┐
+                                   │ FastAPI（查询/统计/启停）│
+                                   └───────────┬─────────────┘
+                                               ▼
+                                   ┌─────────────────────────┐
+                                   │ Web 界面（原生 ES Mod.） │
+                                   └─────────────────────────┘
+```
+
+| 组件 | 技术 | 为什么选它（而不是替代方案） |
+|---|---|---|
+| 检测引擎 | Suricata 7.0，IDS 模式 | 有成熟的规则语法与流重组、协议解析，`eve.json` 是结构化输出可直接消费。替代方案是自己写 Sniffer + 规则引擎，等于重写一遍协议栈，48 小时内不可能可靠 |
+| 采集 | Python 标准库按行 tail | 只需消费一个文件，引 filebeat/Kafka 的运维成本 > 收益。代价是文件轮转与 offset 要自己管，已用"offset 落库 + 整行 sha1 去重"补上 |
+| 存储 | SQLite（命名卷） | 零配置、单文件可备份、评测能"一场景一库"隔离。替代 MySQL 会多一个容器与初始化脚本，收益只在百万行以上才出现 |
+| 后端 | FastAPI | 与采集器同语言，直接复用 `db.py` 的 SCHEMA/COLUMNS/connect；参数校验与错误码写起来比裸 `http.server` 短 |
+| 前端 | 原生 HTML + ES Module | 零构建：没有 `package.json`、`node_modules`、打包链，浏览器直接加载，验收不依赖 npm。代价是没有组件生态，ECharts 单独 vendored 解决 |
+| 编排 | Docker Compose | 三容器拓扑 + 引擎的 `NET_RAW`/`NET_ADMIN` 权限声明式表达；`make up` 一条命令起全栈 |
+| 评测 | 自写 `run_validation.py` | 指标口径（命中/漏报/误报、两套时延、两套 Recall）必须能自己解释；套通用框架反而要写适配层 |
 
 ## 数据流
 
@@ -122,9 +184,38 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 .venv/Scripts/python.exe validation/run_mutation.py    # 生成 4 个变种 → 回放 → 对比预判
 ```
 
-结果：4 个变种中 3 个与预判一致；SQLi 全编码的预判错了（实测 100/150 命中），
-根因是 `http.uri` 会做一次百分号解码——"编码"不是绕过手段，"关键字拆词"才是。
+结果：4 个变种拆成 **7 组实测，4 组与预判一致、3 组被推翻**（V2 慢扫、V3a/V3b 编码）。
+SQLi 全编码的预判错了（实测 100/150 命中），根因是 `http.uri` 会做一次百分号解码——
+"编码"不是绕过手段，"关键字拆词"（`UN/**/ION`，实测 0/50）才是。
 详见 `validation/predictions.md` 与 `docs/自验报告.md` 的 M10 小节。
+
+## 数据自验结果
+
+数据来源：`validation/report.json`，生成时间 `2026-12-07T14:17:13Z`（重跑 `make validate` 会刷新）。
+下表数字与 json 一一对应，口径解释见 `validation/report.md`。
+
+| 场景 | pcap | 期望条数 | 命中期望 | 实际告警 | 判定 |
+|---|---|---|---|---|---|
+| 正常基线 | `benign_mixed.pcap` | 0（负样本） | — | 0 | PASS |
+| SSH 爆破 | `bruteforce_ssh.pcap` | 1 | 1 | 10 | PASS |
+| C2 心跳 | `c2_heartbeat.pcap` | 1 | 1 | 18 | PASS |
+| DNS 超长标签 | `dns_abnormal.pcap` | 1 | 1 | 600 | PASS |
+| SYN 扫描 | `scan_syn.pcap` | 1 | 1 | 1 | PASS |
+| HTTP SQLi | `sqli_http.pcap` | 5 | 5 | 150 | PASS |
+
+| 总体指标 | 数值 | 口径 |
+|---|---|---|
+| 场景 / 期望 | 6 / 9，全 PASS | 5 攻击 + 1 正常 |
+| TP / FP / FN | 779 / 0 / 0 | TP、FP 按告警条数，FN 按期望条数 |
+| Recall（按期望）/ Recall（按条数） | 100.0% / 100.0% | 两套口径都列出，避免"挑好看的那个" |
+| Precision / F1 | 100.0% / 1.000 | 由上面两项计算 |
+| 原始告警 / 入库 | 779 / 779 | 采集器整行 sha1 去重，本轮无重读行，去重率 0.0% |
+| 时延（回放墙钟→入库） | 均值 1,525.9 ms，最大 1,614.5 ms | 真实处理时延 |
+| 时延（包时间→入库） | 均值 29,386,515,141.9 ms | 样本时间固定在 2026-01-01，含约一年历史偏移，只作绝对量记录 |
+
+**FP=0、FN=0 不等于无缺陷**：本次期望只覆盖 9 条已写进 `ground_truth` 的形态，
+没写进期望的绕过方式不会计入召回。已知漏报面（DoH/DoT、分布式爆破、POST body 注入、
+关键字拆词、非标准端口等）逐条登记在 `validation/report.md` §6 与本文「已知缺陷」。
 
 ## Web 界面说明（M5）
 
@@ -172,34 +263,99 @@ make validate PYTHON=.venv/Scripts/python.exe     # 指定解释器
 - `ENGINE_META_PATH`：规则加载耗时实测文件（默认容器内 `/var/log/suricata/rules_load.json`，
   即仓库 `out/rules_load.json`；由 `make engine-cost` 生成，缺失时面板显示"未测量"）
 
-## 已知限制
+## 已知缺陷
 
-1. **规则启停不热重载**：只改 `rules/local.rules`，在线引擎要等下次回放/重启才生效；
-   接口返回 `applied_via=next_replay` 如实说明。语法校验用 `docker compose exec suricata suricata -T -c /etc/suricata/suricata.yaml`。
-2. **无鉴权**：任何能访问 8000 端口的人都能启停规则（M11 补）。
-3. **处置无身份认证**：`X-Operator` 是自报工号，任何人都能填任意名字；审计记录的是"谁声称操作"，
-   不是"谁有权操作"，鉴权随 M11 补。
-4. **聚合是查询时计算**：同一份数据换窗口 N 就换分组，不做物化；大库（百万行级）的聚合查询性能未压测，
-   当前规模（10 万行内）实测可用。组状态取"组内最近一次处置"，组内混排状态会标 `status_mixed`。
-5. **规则加载耗时是"实测"不是"引擎自报"**：eve.json 的 `stats` 只有 `rules_loaded/last_reload`，
-   没有耗时字段；面板上的数值来自 `suricata -T` 冷启动计时（含容器 exec 开销，偏大），
-   不含热重载；未跑 `make engine-cost` 时显示"—"。pcap 回放模式下 `stats.capture` 可能缺失，
-   丢包显示"—"而不是 0；多次引擎运行混在一份 eve.json 里时，差分类速率会判为不可比（显示"—"）。
-6. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
-   静态资源是只读挂载，改前端刷新即可。
-7. **评测口径有限**：M9 只跑 6 个自造样本、9 条期望；没有真实流量、没有告警聚合，
-   Precision 按告警条数算会被"逐请求告警"自然压低，不代表线上误报率。指标只从 `validation/report.json` 读；
-   聚合口径的去重率（`/api/aggregation`）是另一套统计，不参与评测指标。
-8. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
-   拿内网源打它只能得到结构性漏报，故不伪造命中，补样本放 M10，评测里也不计该规则指标。
-9. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
-   （同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发，M7 复核仍如此）；稳定的是"不足阈值 0 条、达标窗口内 1 条"。
-   文档只承诺条数与命中的 sid，不承诺逐字节一致的时间戳。
-10. **同源高密度流量可能"计数打亮"**：M7 实测单源 180 条 HTTP 会话会让 1000001 偶发误报
-   （按包时间算远低于阈值），属 `threshold` 离线回放的计数压缩问题。样本侧已用"多源分散"规避，
-   规则侧未改；真实线上高密度同源流量仍需按此风险看待。
-11. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
-   不能代表完整 SSH 爆破行为（解析器也未启用 ssh app-layer）。
+每条都写"影响 + 修法"。写"无"说明没检查过——这里是 12 条，逐条可复现。
+修法与优先级见 `agent-log/review.md` 的遗留风险段。
+
+1. **规则启停不热重载**
+   - 影响：界面关掉某条规则后，正在运行的在线引擎不会立刻停用，要等下次回放或重启容器。
+     这段时间的告警仍按旧规则产生，容易被误认为"启停没生效"。接口返回 `applied_via=next_replay` 如实说明，但用户不一定看返回值。
+   - 修法：给 Suricata 发 `SIGUSR2` 触发规则重载，或用 `suricatasc` 走 unix socket 的 `reload-rules`；
+     需要把 socket 挂进后端容器并做权限控制，属于 M11 的活。当前用 `make rules-check` 兜住"文件改对了但语法错"的风险。
+2. **无鉴权：任何能访问 8000 端口的人都能启停规则**
+   - 影响：能改 `rules/local.rules` 就等于能关掉检测。演示环境可接受，暴露到内网就是真实风险。
+   - 修法：反向代理加 basic auth 或后端加 token 中间件（FastAPI `Depends`），只读角色只放行 GET。
+     工作量约半天，未做是因为会连带改前端所有请求头。
+3. **处置流转无身份认证**
+   - 影响：`X-Operator` 是自报工号，任何人可填任意名字。审计记录的是"谁声称操作"，不是"谁有权操作"，出问题时不能作为追责依据。
+   - 修法：与第 2 条共用同一套鉴权，`operator` 从 token 解出而不是从请求头取；审计表加 `source_ip` 便于溯源。
+4. **聚合是查询时计算，不做物化**
+   - 影响：同一份数据换 `DEDUP_WINDOW_SEC` 就换分组，历史结论不可复现；百万行级聚合查询未压测，
+     当前库（1.4 万行 events / 1559 条 alert）实测可用。组状态取"组内最近一次处置"，组内混排会标 `status_mixed`。
+   - 修法：物化 `alert_group` 表 + 入库时增量归组；代价是窗口参数变更需要重算，得不偿失之前不做。
+5. **规则加载耗时是"实测"不是"引擎自报"**
+   - 影响：`stats` 事件只有 `rules_loaded/last_reload`，没有耗时字段，面板数值来自 `suricata -T` 冷启动计时
+     （含容器 exec 开销，偏大）。未跑 `make engine-cost` 时显示"—"；pcap 回放模式下 `stats.capture` 可能缺失，
+     丢包显示"—"而不是 0；多次引擎运行混在一份 eve.json 里时差分类速率判为不可比（显示"—"）。
+   - 修法：`suricatasc -c ruleset-stats` 能拿到部分计数，但耗时仍需外部计时；更彻底是加 prometheus 输出。
+     已用"显示 — 而不是 0"避免把缺失当真实值。
+6. **前后端同容器**
+   - 影响：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；静态资源只读挂载，改前端刷新即可。
+   - 修法：拆成独立 nginx 容器，用 `FRONTEND_DIR` 已有抽象即可切；不做的理由是当前只有一个前端使用者。
+7. **评测覆盖有限：6 个自造样本、9 条期望，无真实流量**
+   - 影响：Precision 按告警条数算，会被"逐请求告警"自然压低，不代表线上误报率；没有真实流量基线，
+     FP=0 只说明"这套自造正常流量不触发规则"。
+   - 修法：接一份真实出口流量（脱敏）做负样本基线；把 `ground_truth` 扩到 20+ 条期望。
+     指标口径本身不用改，脚本已支持任意份 `ground_truth/*.json`。
+8. **规则 1000002（外部慢扫）本轮无样本，不参与指标**
+   - 影响：6 条规则里有 1 条只有 M6 的历史命中记录，评测报告不计它。读者可能误以为 6 条规则都被自动验证过——实际是 5 条。
+   - 修法：样本约束要求目的 IP 固定、源只用内网段，与该规则"源必须在 `$EXTERNAL_NET`"冲突。
+     补一个源为外网段的样本即可（`gen_pcap.py` 里改 `src_ip` 后重写一份 ground truth），1 小时内可完成。
+9. **阈值触发点不可精确复现**
+   - 影响：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动（同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发）。
+     稳定的是"不足阈值 0 条、达标窗口内 1 条"。任何"第 N 个包必然告警"的断言都会间歇性失败。
+   - 修法：单线程回放（`--runmode=single`）可固定触发点，代价是回放变慢；当前选择改文档口径而不是改引擎。
+10. **同源高密度流量会"计数打亮"阈值规则**
+    - 影响：单源 180 条 HTTP 会话（按包时间算远低于 10 秒阈值）会让 1000001 偶发误报，
+      根因是离线回放的计数压缩。样本侧已用"多源分散"（5 源 × 36 条）规避，规则侧未改。
+    - 修法：`threshold` 换 `detection_filter` 并按流统计，或加 `flow:to_server` 之外的目的端口白名单；
+      需要先在真实流量上确认不会引入新的漏报。
+11. **SSH 样本不含真实认证过程**
+    - 影响：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN，不区分认证成功/失败。
+      真实爆破的"失败重试"语义没有被覆盖，无法证明对成功爆破后的横向移动无感。
+    - 修法：造带 `SSH-2.0` 版本串与失败响应（`Authentication failed`）的完整会话，并在 `suricata.yaml` 启用 ssh app-layer；
+      解析器同步加 ssh 事件类型。
+12. **删库后历史告警会被重灌（验收时实测发现）**
+    - 影响：采集器 offset 存在 SQLite 里。`docker compose down -v` 或删 `td.db` 后 offset 归零，
+      采集器会把 `out/eve.json` 里**现存的全部告警**重新入库。本次验收实测：清卷后 150 条历史告警被重灌；
+      若 `out/eve.json` 从未清理，可能重灌多轮回放的累计告警，界面上的"总告警数"会虚高。
+    - 修法：清库时同时清 `out/eve.json`（`make replay` 就是这种成对清理）；或把 offset 移出 db
+      （独立文件 / 与 eve.json 同目录），让"清库"与"重置读取位置"解耦。README「常见问题」已提示这一行为。
+
+## 设计取舍
+
+每条都写"选了什么 / 放弃什么 / 代价是什么"，对应 `agent-log/decisions.md` 的 D 编号。
+
+- **引擎用 Suricata 而不是自研检测器**（D 见 `rules/README.md` 背景）：自研等于重写协议解析与流重组，
+  48 小时内不可能可靠。代价是规则语法受限于 Suricata，且必须吃透 `eve.json` 字段（见 `agent-log/bugs.md` 里 6 条字段类错误）。
+- **采集自写 tail，不用 filebeat/Kafka**（D24 邻居）：只读一个文件，引入消息队列的运维成本大于收益。
+  代价是文件轮转、半行、offset 全要自己处理，多花了约 1 小时。
+- **存储用 SQLite 而不是 MySQL**：零配置、单文件可备份、评测能一场景一库隔离（`validation/.tmp/td_eval.db`）。
+  代价是并发写只有单写者，百万行以上要换；当前 1.4 万行 events 无压力。
+- **前端零构建 + vendored ECharts，不用 CDN 也不上打包器**（D8/D10）：浏览器直接加载 ES Module，
+  没有 `node_modules`，断网可用，验收不依赖 npm。代价是没有组件生态，ECharts 需自行校验完整性
+  （SHA256 与 `package-lock.json` 的 `integrity` 比对，见 `frontend/vendor/README.md`）。
+- **前端同源托管，不另起 nginx**（D9）：少一个端口、一份 CORS 配置、一个镜像。代价是改后端镜像会连前端一起重启。
+- **路由用 hash 而不是 History API**（D11）：静态托管无需服务端 rewrite，刷新与直达都不会 404。代价是 URL 里带 `#/`。
+- **聚合在查询时算，不落 group 表**（D30）：换窗口不用重算历史，实现只有几十行。代价是百万行级性能未验证，
+  且历史结论随窗口参数变化（已写进已知缺陷 4）。
+- **处置改整组，不改单行**（D31）：用户看到的是聚合后的一行，只改代表行会造成"组内状态不一致"。
+  代价是原始行状态被组状态覆盖，审计表必须记录影响条数。
+- **评测自写脚本，不套通用框架**：命中/漏报/误报、两套时延、两套 Recall 的口径必须自己能解释；
+  通用框架要写适配层，反而更慢。代价是没有现成的可视化，报告靠 `report.md` 渲染。
+- **评测采集在宿主机跑独立库**（D24）：与线上 `td.db` 物理隔离，评测可以随便清库、重复回放。
+  代价是"评测时延"比容器内真实链路偏小（已在 `report.md` 声明）。
+- **主动砍掉的功能**：事件串联（需求 E3）、登录与角色（E5）、实时推送（O1）、MITRE 映射（O3）、
+  LLM 研判（O4）、多 pcap 并发（O5）。理由：48 小时窗口里 P0 全绿 + P1 三项（聚合、流转、可观测）比
+  铺满功能更重要；E3 与 E5 的验收成本（阶段顺序可解释、权限真的生效）高于剩余时间，
+  与其做半成品，不如在文档里说清没做。
+
+## 工时
+
+累计 **约 21 小时**（D1 8.5 h / D2 12.5 h），25 次提交跨两天。
+工时与卡点明细见 `docs/worklog.md`；卡点分布：引擎字段认知 23%、容器权限 19%、工具链编码 19%、
+阈值可复现性 15%、数据库迁移 15%、前端验收口径 9%。
 
 ## 目录
 
@@ -210,7 +366,7 @@ frontend/src/     index.html + styles.css + app.js + lib/ + views/
 frontend/vendor/  vendored ECharts（含许可证与校验和）
 frontend/tests/   node --test 用例 + 真实浏览器验收脚本
 data/             gen_pcap.py 与样本 pcap（pcap 不入库）
-validation/       ground_truth/*.json + run_validation.py + report.json / report.md
-docs/             自验报告
+validation/       ground_truth/*.json + run_validation.py + report.json / report.md + predictions.md
+docs/             自验报告.md（逐模块 + 总览 + 自查清单）、worklog.md（工时与卡点）
 agent-log/        prompts / decisions / bugs / review 台账
 ```

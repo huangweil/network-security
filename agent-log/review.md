@@ -275,3 +275,28 @@
 | 文件读取安全 | ✅ | 只读固定路径 JSON；解析失败/缺失一律返回 null，不抛栈到前端 |
 | 数据真实性 | ✅ | 三个数字各有来源；缺失显示"—"；计数器回退不给负数（B26） |
 | 写操作 | — | 本模块只读，不写库、不改规则文件 |
+
+## M12 交付阶段 · 安全与文档一致性自查
+
+审查对象：`README.md`、`docs/自验报告.md`、`docs/worklog.md`、`agent-log/*`，以及交付前的整体回归。
+
+| # | 检查项 | 结果 | 证据（本轮实测命令与输出） |
+|---|---|---|---|
+| 1 | 命令注入面：`shell=True` / `os.system` / `eval(` / `exec(` | ✅ 0 处 | 对 `backend/app/**`、`validation/*.py`、`data/*.py` 全查，四类合计 0 |
+| 2 | 前端 XSS：`v-html` / `innerHTML` / `document.write` | ✅ 0 处 | `frontend/src` 全查 0 处；payload 恶意串只显示为文本（浏览器用例通过） |
+| 3 | 真实密钥未入库 | ✅ | `git log --all -- .env` 输出为空；仓库只有 `.env.example` 占位符 |
+| 4 | 第三方前端库完整性 | ✅ | `frontend/vendor/echarts.min.js` 的 SHA256 与 `package-lock.json` 中 `node_modules/echarts` 的 `integrity` 一致，`version` 匹配 |
+| 5 | 验收残留数据未污染交付库 | ✅ | F7 实测注入的 XSS 测试行已删除；容器内 `/tmp/seed_xss.py`、`/tmp/cleanup_xss.py` 已 `rm -f` |
+| 6 | 清卷重建可用 | ✅ | `down -v` + `up -d` 1.0 s，30 s 内 healthy，`/health` 200、`/api/alerts` 200；**顺带发现"删库重灌"**（offset 存库），已登记为 README 已知缺陷 12 |
+| 7 | 文档无占位符残留 | ✅ | `README.md` + `docs/*.md` 全文 `grep "__"` → 0 命中 |
+| 8 | 文档数字与 `report.json` 一致 | ✅ | 逐项核对 779/0/0、9/9、100%/100%/1.000、1525.9/1614.5 ms、6 场景各条数与时延 |
+| 9 | 已知缺陷不写"无" | ✅ | README 12 条，每条含影响 + 修法；自验报告 §4 列 8 条并给根因 |
+| 10 | 台账达标 | ✅ | prompts 36 条（逐条标注有效/废话）、decisions 32 条、bugs 26 条（四要素齐全）、review 分模块清单 |
+| 11 | 回归未退化 | ✅ | `pytest backend/tests -q` 97 passed；`node --test` 16 passed / 0 failed；`make validate` 6/6 PASS |
+
+## 遗留风险（交付时仍需对方知晓）
+
+1. **无鉴权**：8000 端口可达者即可启停规则、改写处置状态。演示可接受，内网暴露前必须补（见 README 已知缺陷 2/3）。
+2. **1000002 规则无自动验证**：6 条规则里只有 5 条被 `make validate` 覆盖，报告不计该规则指标。
+3. **录屏未录制**：提交前自查清单第 11 项标记"待本人录制"，文档不能替代。
+4. **评测样本为自造**：Precision/Recall 只对 6 个自造样本成立，不代表真实流量；负样本未覆盖 22/4444 端口与合法长标签域名。

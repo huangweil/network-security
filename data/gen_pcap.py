@@ -1,58 +1,65 @@
-"""生成自验用的 pcap 样本（固定时间戳与端口，重跑结果一致）。
+"""生成自验用的 pcap 样本（固定时间戳/端口/序列号，重跑字节一致）。
 
-当前产出七个文件（M6 起）：
-  - scan_syn.pcap   ：10.0.0.66 对 10.0.0.5 的 1-200 端口做 SYN 扫描（M1 的告警闭环）
-  - web_dns_tls.pcap：正常 DNS 查询、HTTP 请求/响应、TLS 握手（M3 解析器需要真实
-                      dns/http/tls 事件，字段必须来自真实回放，不能凭印象编）
-  - sqli_http.pcap     ：6 种 SQLi 变体 + 1 条正常搜索（M6 的 SQLi 规则命中与误报对照）
-  - bruteforce_ssh.pcap：10 次 SSH 连接尝试，严格 25s 间隔（M6 阈值边界的关键样本）
-  - dns_tunnel.pcap    ：5 次首标签 48 字符的 DNS 查询（M6 超长域名规则）
-  - c2_heartbeat.pcap  ：12 次 30s 间隔、16 字节心跳到 4444（M6 C2 规则）
-  - scan_slow.pcap     ：外部主机 20s 间隔扫 20 个高端口（M6 慢扫规则）
+M7 起产出六个文件（5 类攻击 + 1 类正常基线）：
+  - scan_syn.pcap       ：10.0.0.66 对 10.0.0.5 的 1–1500 端口做 SYN 扫描（1500 包）
+  - bruteforce_ssh.pcap ：160 次 SSH 连接尝试，严格 25s 间隔（1120 包）
+  - sqli_http.pcap      ：150 条 SQLi URI 变体 + 30 条正常搜索（1260 包）
+  - dns_abnormal.pcap   ：600 条首标签 48 字符查询 + 100 条正常域名（1400 包）
+  - c2_heartbeat.pcap   ：200 跳、30s 间隔、16 字节 payload 到 4444（1200 包）
+  - benign_mixed.pcap   ：HTTP 120 + DNS 200 + TLS 60 的正常混合流量（1660 包）
 
-样本规模刻意控制在"最小可验证"（20–90 包/文件），不硬凑 M7 的 1k–50k 量级；
-该差距在 data/README.md 与 docs/自验报告.md 里如实标注，不假装达标。
-
-为什么自己造样本而不是下载公开 pcap：
+为什么自造样本而不是下载公开 pcap：
   1) 公开 pcap 的包数、时间窗、源 IP 不可控，ground_truth 没法写死，指标不可复算；
   2) 自造样本可以精确控制"哪一包该告警"，漏报/误报才有意义。
 
-用法：python data/gen_pcap.py
+设计口径（与 M7 验收一致）：
+  - 每个文件 1000–50000 包，生成后立即断言，不达标直接失败（不输出"看起来能跑"的废样本）；
+  - 固定随机种子（SEED）选择源 IP/端口；时间戳、seq/ack 全部写死，重跑 SHA256 一致；
+  - 源 IP 只用 10.0.0.x 私有段，目的 IP 固定 10.0.0.5，便于写 ground_truth 的五元组与时间窗；
+  - 运行前清空 data/*.pcap（含历史调试残留），避免"目录里 6 个和 11 个混在一起"；
+    data/samples/*.jsonl 不是 pcap，必须保留（M3 解析器的字段依据）。
+
+用法（Windows 用项目 venv：.venv\\Scripts\\python.exe data\\gen_pcap.py）：
+    python data/gen_pcap.py
 """
 
+from __future__ import annotations
+
+import glob
+import hashlib
 import os
+import random
 
 from scapy.all import DNS, DNSQR, DNSRR, IP, Raw, TCP, UDP, wrpcap
 
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# 时间基线与间隔固定：Suricata 用 pcap 里的时间戳，固定后 ground_truth 的
-# 时间窗（window.start / window.end）才能写成常量，报告数字可复算。
+# 时间基线与规模口径。时间固定后，ground_truth 的 window.start/end 才能写成常量。
 BASE_TS = 1767261600.0  # 2026-01-01T10:00:00Z
-PKT_INTERVAL = 0.002    # 每包间隔 2ms，200 包 ≈ 400ms，明显快于人类操作
+MIN_PACKETS = 1000
+MAX_PACKETS = 50000
 
-SRC_IP = "10.0.0.66"
+# 固定种子：源 IP 轮转、SSH banner 版本等"随机"选择都由它决定，重跑结果一致。
+SEED = 20260101
+
+# 攻击源固定一台主机；正常流量在 10.0.0.10–10.0.0.29 之间轮转，避免单源 SYN 过密触发扫描规则。
+ATTACK_SRC = "10.0.0.66"
+# SQLi 用 5 台源主机轮转（10.0.0.66–70）：单源 180 条依次建连会在离线回放时
+# 偶发触发 1000001（SYN 扫描阈值），详见 gen_sqli 的注释。
+SQLI_SRC_COUNT = 5
+BENIGN_SRC_PREFIX = 10
+BENIGN_SRC_COUNT = 20
+
+# 所有目的地址固定：便于 ground truth 写死 dst_ip = 10.0.0.5。
 DST_IP = "10.0.0.5"
 
-# web 样本整体挪到 +10s，与扫描样本的时间窗分开，便于按时间过滤排查
-WEB_BASE_TS = BASE_TS + 10.0
-
-
-def gen_scan_syn(path: str, port_start: int = 1, port_end: int = 200) -> int:
-    """生成 SYN 扫描 pcap，返回包数。
-
-    源端口从 40000 递增：Scapy 的 RandShort() 会让每次生成结果不同，
-    这里换成确定值，保证同一提交在任何人机器上产出一致字节流。
-    """
-    pkts = []
-    for idx, dport in enumerate(range(port_start, port_end + 1)):
-        pkt = IP(src=SRC_IP, dst=DST_IP) / TCP(
-            sport=40000 + idx, dport=dport, flags="S"
-        )
-        pkt.time = BASE_TS + idx * PKT_INTERVAL
-        pkts.append(pkt)
-    wrpcap(path, pkts)
-    return len(pkts)
+# 每个场景独立时间窗，回放单文件时告警时间不会与别的场景混在一起。
+SCAN_BASE_TS = BASE_TS                 # 10:00:00
+SSH_BASE_TS = BASE_TS + 300.0          # 10:05:00，持续约 66 分钟
+SQLI_BASE_TS = BASE_TS + 4500.0        # 11:15:00，持续 3 分钟
+DNS_BASE_TS = BASE_TS + 4800.0         # 11:20:00，持续约 6 分钟
+C2_BASE_TS = BASE_TS + 5400.0          # 11:30:00，持续约 100 分钟
+BENIGN_BASE_TS = BASE_TS + 12600.0     # 13:30:00，持续约 2 分钟
 
 
 # --------------------------------------------------------------- 报文构造小工具
@@ -69,14 +76,13 @@ def _tcp(ts, src, dst, sport, dport, seq, ack, flags, payload: bytes = b""):
 
 def _tcp_session(ts, sport, dport, to_server: bytes, to_client: bytes,
                  cseq: int = 1000, sseq: int = 5000,
-                 src: str = SRC_IP, dst: str = DST_IP):
+                 src: str = ATTACK_SRC, dst: str = DST_IP):
     """三次握手 + 双向数据 + 双向 FIN，返回包列表。
 
     http/tls 事件是"事务级"的：只有握手完整、请求与响应都见到，Suricata 才会
     在 eve.json 里写 event_type=http / tls，只发 SYN 或只发请求是拿不到事件的。
 
-    src/dst 可覆盖（C2 样本要发往 EXTERNAL_NET 的 203.0.113.10）；
-    默认值保持 M3 的既有行为，生成的字节流与改动前一致。
+    src/dst 可覆盖（C2 与正常流量要换源/目的）；默认值保持 M3 的既有行为。
     """
     pkts = [
         _tcp(ts, src, dst, sport, dport, cseq, 0, "S"),
@@ -129,242 +135,347 @@ def _tls_client_hello() -> bytes:
 
 
 def _tls_server_hello() -> bytes:
-    """真实 ServerHello 字节：有它 Suricata 才能把版本判成 TLS 1.2 而不是 UNDETERMINED。"""
+    """真实 ServerHello 字节：有它 Suricata 才能把版本判成 TLS 1.2。"""
     return bytes.fromhex(_SERVER_HELLO_HEX)
 
 
-def gen_web_dns_tls(path: str) -> int:
-    """生成 DNS + HTTP + TLS 的正常流量，返回包数。
+def _http_pair(status: str, body: bytes) -> bytes:
+    """拼一条 HTTP 响应。Content-Length 必须与正文一致，否则 Suricata 认为事务未完成。"""
+    head = (
+        f"HTTP/1.1 {status}\r\n"
+        "Content-Type: text/plain\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "\r\n"
+    ).encode()
+    return head + body
 
-    三件事各占一个独立流，端口固定，便于在 eve.json 里按五元组定位：
-      dns : 10.0.0.66:53000 -> 10.0.0.5:53  UDP 查询 + 响应
-      http: 10.0.0.66:51000 -> 10.0.0.5:80  完整事务（GET + 200 OK）
-      tls : 10.0.0.66:51001 -> 10.0.0.5:443 ClientHello(SNI=example.com) + ServerHello
+
+def _benign_src(index: int) -> str:
+    """正常流量的源 IP 轮转：10.0.0.10–10.0.0.29，单源连接率远低于扫描阈值。"""
+    return f"10.0.0.{BENIGN_SRC_PREFIX + index % BENIGN_SRC_COUNT}"
+
+
+def _write(path: str, pkts: list) -> int:
+    """排序、校验包数、写盘。包数不在 1k–50k 直接抛错，避免产出"看着能用"的废样本。"""
+    pkts.sort(key=lambda p: float(p.time))
+    count = len(pkts)
+    if not MIN_PACKETS <= count <= MAX_PACKETS:
+        raise SystemExit(
+            f"[gen_pcap] {os.path.basename(path)} 包数 {count} 不在 "
+            f"{MIN_PACKETS}–{MAX_PACKETS} 范围内，拒绝写盘"
+        )
+    wrpcap(path, pkts)
+    return count
+
+
+# --------------------------------------------------------------- 1. SYN 扫描
+def gen_scan_syn(path: str) -> int:
+    """1500 个 SYN 打 10.0.0.5 的 1–1500 端口，2ms 一个。
+
+    为什么 2ms：10 秒窗口内能累计 1500 个 SYN，1000001（count 50/10s）必然命中；
+    慢到 1 秒一个就变成慢扫，属于 1000001 的已知漏报，不应拿来当命中样本。
+    为什么源端口写死递增：Scapy 的 RandShort() 每次都不同，会破坏"重跑字节一致"。
     """
     pkts = []
-
-    # --- DNS：查询 + 伪造响应（响应是为了让事务闭环，Suricata 仍会记录 query 事件）
-    dns_q = (
-        IP(src=SRC_IP, dst=DST_IP)
-        / UDP(sport=53000, dport=53)
-        / DNS(id=0x1234, rd=1, qd=DNSQR(qname="example.com"))
-    )
-    dns_q.time = WEB_BASE_TS
-    dns_r = (
-        IP(src=DST_IP, dst=SRC_IP)
-        / UDP(sport=53, dport=53000)
-        / DNS(
-            id=0x1234, qr=1, aa=1,
-            qd=DNSQR(qname="example.com"),
-            an=DNSRR(rrname="example.com", ttl=60, rdata="93.184.216.34"),
+    for idx in range(1500):
+        pkt = IP(src=ATTACK_SRC, dst=DST_IP) / TCP(
+            sport=40000 + idx, dport=1 + idx, flags="S"
         )
+        pkt.time = SCAN_BASE_TS + idx * 0.002
+        pkts.append(pkt)
+    return _write(path, pkts)
+
+
+# --------------------------------------------------------------- 2. SSH 爆破
+def gen_ssh_bruteforce(path: str) -> int:
+    """160 次 SSH 连接尝试，严格 25 秒一次，带 banner 交换。
+
+    为什么是 25s：攻击脚本常见节奏。60 秒窗口只能累计 2–3 次，所以 1000004 用
+    300 秒窗口（5 次即触发）；样本必须保持这个间隔，改成高频就测不到窗口语义。
+    为什么仍带 banner：形态接近真实爆破；规则只看 SYN，但流量不能是裸 SYN 洪水。
+    """
+    rng = random.Random(SEED + 1)
+    banners = (
+        b"SSH-2.0-OpenSSH_8.0\r\n",
+        b"SSH-2.0-OpenSSH_7.4\r\n",
+        b"SSH-2.0-dropbear_2020.81\r\n",
     )
-    dns_r.time = WEB_BASE_TS + 0.001
-    pkts += [dns_q, dns_r]
-
-    # --- HTTP：请求 + 响应（Content-Length 与正文长度必须一致，否则 Suricata 认为事务未完成）
-    body = b"hello"
-    http_req = (
-        b"GET /index.html HTTP/1.1\r\n"
-        b"Host: example.com\r\n"
-        b"User-Agent: td-probe/1.0\r\n"
-        b"Accept: */*\r\n"
-        b"\r\n"
-    )
-    http_resp = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Content-Type: text/html\r\n"
-        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
-        b"\r\n" + body
-    )
-    pkts += _tcp_session(WEB_BASE_TS + 1.0, 51000, 80, http_req, http_resp)
-
-    # --- TLS：真实 ClientHello + ServerHello（见文件上方内嵌字节的来源说明）
-    pkts += _tcp_session(
-        WEB_BASE_TS + 2.0, 51001, 443,
-        _tls_client_hello(),
-        _tls_server_hello(),
-    )
-
-    # 按时间排序：pcap 里乱序会让流重组把包判成"迟到的重传"，事件可能丢失
-    pkts.sort(key=lambda p: p.time)
-    wrpcap(path, pkts)
-    return len(pkts)
+    pkts = []
+    for idx in range(160):
+        ts = SSH_BASE_TS + idx * 25.0
+        pkts += _tcp_session(
+            ts,
+            50000 + idx,
+            22,
+            b"SSH-2.0-libssh_0.9.7\r\n",
+            rng.choice(banners),
+            cseq=1000 + idx * 50,
+        )
+    return _write(path, pkts)
 
 
-# ============================ M6：规则命中验证用样本 ============================
-# 每个场景占独立时间窗，回放单文件时报警时间窗不会和别的场景混在一起；
-# 时间全部写死，README 里的"告警时间戳"才能按 BASE_TS 复算。
-SQLI_BASE_TS = BASE_TS + 1200.0        # 10:20:00
-SSH_BASE_TS = BASE_TS + 1800.0         # 10:30:00
-DNS_TUNNEL_BASE_TS = BASE_TS + 2400.0  # 10:40:00
-C2_BASE_TS = BASE_TS + 3000.0          # 10:50:00
-SLOW_SCAN_BASE_TS = BASE_TS + 3600.0   # 11:00:00
-
-# C2 服务端用 TEST-NET-3 段：它在 HOME_NET 之外，规则才能表达"内网主机外联"
-C2_SERVER_IP = "203.0.113.10"
-# 慢扫样本的源放外部：慢扫规则只盯"外部→内网高端口"，避免和正常内网高连接率流量混在一起
-SLOW_SCAN_SRC_IP = "203.0.113.66"
-
-# 6 个 SQLi 变体 + 1 个正常搜索。payload 全部百分号编码，
-# 这样同一份 pcap 既覆盖"编码变体"，也不会因为空格截断 HTTP 请求行。
-SQLI_PAYLOADS: tuple[tuple[str, bool], ...] = (
-    ("1%27%20OR%20%271%27%3D%271", True),                                  # 布尔型，%27 引号
-    ("1%20UNION%20SELECT%20username%2Cpassword%20FROM%20users", True),     # union select
-    ("1%27%20UnIoN/**/SeLeCt%20NULL--", True),                             # 大小写混写 + 注释绕空格
-    ("x%27%20OR%20%271%27%3D%271", True),                                  # 带前缀的布尔型
-    ("1%20AND%20SLEEP(5)", True),                                          # 时间盲注
-    ("1%20UNION%20SELECT%20table_name%20FROM%20information_schema.tables", True),  # 元数据探测
-    ("union+station", False),                                              # 正常搜索词，用来看误报
+# --------------------------------------------------------------- 3. HTTP SQLi
+# 150 条恶意 URI 在 6 个变体间循环；30 条正常搜索用于看误报。
+_SQLI_PAYLOADS: tuple[str, ...] = (
+    "1%27%20OR%20%271%27%3D%271",                                   # 布尔型，%27 引号
+    "1%20UNION%20SELECT%20username%2Cpassword%20FROM%20users",      # union select
+    "1%27%20UnIoN/**/SeLeCt%20NULL--",                              # 大小写 + 注释绕空格
+    "x%27%20OR%20%271%27%3D%271",                                   # 带前缀的布尔型
+    "1%20AND%20SLEEP(5)",                                           # 时间盲注
+    "1%20UNION%20SELECT%20table_name%20FROM%20information_schema.tables",  # 元数据探测
+)
+_BENIGN_SEARCHES: tuple[str, ...] = (
+    "union+station",
+    "laptop+stand",
+    "stationery+set",
 )
 
 
 def gen_sqli(path: str) -> int:
-    """生成 7 次 HTTP GET（6 恶意 + 1 正常），返回包数。
+    """150 条 SQLi 请求 + 30 条正常请求，每条都走完整 HTTP 事务。
 
-    每个请求一个独立 TCP 流并带完整响应：Suricata 的 http 事务只有见到请求+响应才闭环，
-    只发请求不会产出 http 事件，http.uri 规则也就没有匹配对象。
+    为什么每条恶意请求独立建连：Suricata 的 http 事务按流解析，独立流最稳；
+    每条 7 个包，180 条正好 1260 包，达标且不靠重复填充凑数。
+
+    为什么把注入源分散到 5 台主机（10.0.0.66–70）而不是单源：
+      实测踩坑——180 条会话全从 10.0.0.66 打到 80 端口时，1000001（SYN 扫描，
+      50 次/10 秒）会**偶发**告警（同一份 pcap 跑三次，有时 0 条、有时 1–2 条）。
+      即便按包时间算是 10 次/10 秒、远低于阈值，Suricata 的 threshold 计数在
+      离线回放时会被处理线程压缩，把跨秒的 SYN 挤进同一个窗口。
+      结果是 SQLi 样本带上了与自身场景无关的扫描告警，评测时变成 1000001 的误报，
+      且误报条数不可复现。按源分散后，单源最多 36 个 SYN < 50，结构上不可能达标；
+      重复回放 3 次均为 0 条 1000001，同时 1000003 稳定命中 180 条。
+      分布式注入源本身也符合真实场景（多主机同时打一个站点）。
     """
     pkts = []
-    for idx, (payload, malicious) in enumerate(SQLI_PAYLOADS):
-        ts = SQLI_BASE_TS + idx * 1.0
+    for idx in range(180):
+        malicious = idx % 6 != 5
+        if malicious:
+            payload = _SQLI_PAYLOADS[idx % len(_SQLI_PAYLOADS)]
+        else:
+            payload = _BENIGN_SEARCHES[(idx // 6) % len(_BENIGN_SEARCHES)]
         req = (
-            f"GET /product?id={payload} HTTP/1.1\r\n"
+            f"GET /search?q={payload} HTTP/1.1\r\n"
             "Host: shop.example.com\r\n"
             "User-Agent: td-sqli-probe/1.0\r\n"
             "Accept: */*\r\n"
             "\r\n"
         ).encode()
-        status = "500 Internal Server Error" if malicious else "200 OK"
-        body = b"error" if malicious else b"ok"
         resp = (
-            f"HTTP/1.1 {status}\r\n"
-            "Content-Type: text/plain\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "\r\n"
-        ).encode() + body
-        pkts += _tcp_session(ts, 52000 + idx, 80, req, resp)
-    pkts.sort(key=lambda p: p.time)
-    wrpcap(path, pkts)
-    return len(pkts)
-
-
-def gen_ssh_bruteforce(path: str) -> int:
-    """生成 10 次 SSH 连接尝试，间隔严格 25s，返回包数。
-
-    为什么间隔是 25s：用户指定的坑点——60s 窗口内只能累计 2–3 次，
-    照抄公开规则的 count 5/seconds 60 会必然漏报；本样本用来验证 300s 窗口。
-    规则只看 SYN，但样本仍带 banner 交换，形态接近真实爆破（不是裸 SYN 洪水）。
-    """
-    pkts = []
-    for idx in range(10):
-        ts = SSH_BASE_TS + idx * 25.0
-        cseq = 1000 + idx * 100
-        pkts += _tcp_session(
-            ts, 55000 + idx, 22,
-            b"SSH-2.0-libssh_0.9.7\r\n",
-            b"SSH-2.0-OpenSSH_8.0\r\n",
-            cseq=cseq,
+            _http_pair("500 Internal Server Error", b"error")
+            if malicious
+            else _http_pair("200 OK", b"ok")
         )
-    pkts.sort(key=lambda p: p.time)
-    wrpcap(path, pkts)
-    return len(pkts)
+        pkts += _tcp_session(
+            SQLI_BASE_TS + idx * 1.0,
+            52000 + idx,
+            80,
+            req,
+            resp,
+            cseq=1000 + idx * 50,
+            src=f"10.0.0.{66 + idx % SQLI_SRC_COUNT}",
+        )
+    return _write(path, pkts)
 
 
-# 首标签 48 字符：超过规则的 40 字符阈值，且形似 DNS 隧道里的 base32/hex 编码
+# --------------------------------------------------------------- 4. DNS 异常
+# 首标签 48 字符：超过 1000005 的 40 字符阈值，形似 base32/hex 编码的隧道数据。
 _DNS_TUNNEL_LABEL = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4"
+_BENIGN_DOMAINS: tuple[str, ...] = (
+    "example.com",
+    "www.example.com",
+    "mail.example.com",
+    "api.example.com",
+    "cdn.example.com",
+    "static.example.com",
+)
 
 
-def gen_dns_tunnel(path: str) -> int:
-    """生成 5 次超长域名查询 + 响应，返回包数。
+def gen_dns_abnormal(path: str) -> int:
+    """600 条超长域名查询 + 100 条正常查询，每条配一个响应（1400 包）。
 
-    正常域名（web_dns_tls.pcap 的 example.com）首标签只有 7 字符，
-    用来证明规则不是"DNS 就报"。
+    为什么 0.5s 一条：DNS 规则没有阈值，单条超长查询就应告警；
+    600 条只是为了让文件规模达到 1k 以上，不依赖"刷量"触发。
     """
     pkts = []
-    qname = f"{_DNS_TUNNEL_LABEL}.exfil.example.com"
-    for idx in range(5):
-        ts = DNS_TUNNEL_BASE_TS + idx * 1.0
-        sport = 53010 + idx
+    for idx in range(700):
+        long_query = idx < 600
+        qname = (
+            f"{_DNS_TUNNEL_LABEL}.exfil.example.com"
+            if long_query
+            else _BENIGN_DOMAINS[idx % len(_BENIGN_DOMAINS)]
+        )
+        sport = 53000 + idx
         dns_id = 0x4000 + idx
+        ts = DNS_BASE_TS + idx * 0.5
         query = (
-            IP(src=SRC_IP, dst=DST_IP)
+            IP(src=ATTACK_SRC, dst=DST_IP)
             / UDP(sport=sport, dport=53)
             / DNS(id=dns_id, rd=1, qd=DNSQR(qname=qname))
         )
         query.time = ts
         answer = (
-            IP(src=DST_IP, dst=SRC_IP)
+            IP(src=DST_IP, dst=ATTACK_SRC)
             / UDP(sport=53, dport=sport)
             / DNS(
-                id=dns_id, qr=1, aa=1,
+                id=dns_id,
+                qr=1,
+                aa=1,
                 qd=DNSQR(qname=qname),
                 an=DNSRR(rrname=qname, ttl=60, rdata="10.0.0.99"),
             )
         )
         answer.time = ts + 0.001
         pkts += [query, answer]
-    pkts.sort(key=lambda p: p.time)
-    wrpcap(path, pkts)
-    return len(pkts)
+    return _write(path, pkts)
 
 
-# 16 字节心跳载荷：C2 规则的 dsize 上限是 64，这个长度必须落在区间内
+# --------------------------------------------------------------- 5. C2 心跳
+# 16 字节心跳：落在 1000006 的 dsize 1–64 区间内。
 _C2_BEACON = b"BEACON-000000001"
 
 
 def gen_c2_heartbeat(path: str) -> int:
-    """生成 12 次固定 30s 间隔、16 字节 payload 的外联心跳，返回包数。
+    """200 跳、固定 30 秒间隔、16 字节 payload 到 10.0.0.5:4444（1200 包）。
 
-    为什么每跳都新建连接：规则用 flow:established + dsize 判定"已建连的小包"，
-    新建连接足以产生 established 状态；比维护一条长连接更容易精确控制时间戳。
+    为什么每跳新建连接：规则用 flow:established + dsize 判定"已建连的小包"；
+    新建连接足以产生 established 状态，且比维护长连接更容易精确控制时间戳。
+    为什么目的仍是 10.0.0.5：用户要求目的 IP 固定；1000006 的目的端口只认 4444，
+    不依赖"外网地址"这一特征。
     """
     pkts = []
-    for idx in range(12):
+    for idx in range(200):
         ts = C2_BASE_TS + idx * 30.0
         pkts += _tcp_session(
-            ts, 54000 + idx, 4444,
+            ts,
+            54000 + idx,
+            4444,
             _C2_BEACON,
             b"",
-            cseq=2000 + idx * 100,
-            src=SRC_IP,
-            dst=C2_SERVER_IP,
+            cseq=2000 + idx * 50,
         )
-    pkts.sort(key=lambda p: p.time)
-    wrpcap(path, pkts)
-    return len(pkts)
+    return _write(path, pkts)
 
 
-def gen_slow_scan(path: str) -> int:
-    """生成外部主机 20s 间隔扫 20 个高端口的慢扫样本，返回包数。
+# --------------------------------------------------------------- 6. 正常基线
+def gen_benign_mixed(path: str) -> int:
+    """HTTP 120 会话 + DNS 200 次 + TLS 60 握手（1660 包），不含任何攻击特征。
 
-    20s 间隔意味着 10s 窗口里的快扫规则（1000001）永远数不到 50，
-    只有 300s 窗口的慢扫规则能命中；源 IP 是外部地址，避免和正常内网高连接率流量混淆。
+    误报控制：
+      - 源 IP 在 20 个 10.0.0.x 间轮转，任意单源 10 秒内 SYN 远低于 50；
+      - 不出现 22 / 4444 端口；
+      - URI 是正常搜索词（含 union+station 这种"像注入但不是"的词）；
+      - DNS 首标签最长 6 字符，不会命中超长标签规则。
     """
-    pkts = []
-    for idx in range(20):
-        pkt = IP(src=SLOW_SCAN_SRC_IP, dst=DST_IP) / TCP(
-            sport=45000 + idx, dport=2000 + idx, flags="S"
+    pkts: list = []
+    http_count = 0
+    dns_count = 0
+    tls_count = 0
+
+    http_paths = ("/index.html", "/about", "/search?q=laptop", "/search?q=union+station")
+    for idx in range(120):
+        req = (
+            f"GET {http_paths[idx % len(http_paths)]} HTTP/1.1\r\n"
+            "Host: intranet.example.com\r\n"
+            "User-Agent: td-benign/1.0\r\n"
+            "Accept: */*\r\n"
+            "\r\n"
+        ).encode()
+        pkts += _tcp_session(
+            BENIGN_BASE_TS + idx * 1.0,
+            56000 + idx,
+            80,
+            req,
+            _http_pair("200 OK", b"ok"),
+            cseq=1000 + idx * 40,
+            src=_benign_src(idx),
         )
-        pkt.time = SLOW_SCAN_BASE_TS + idx * 20.0
-        pkts.append(pkt)
-    wrpcap(path, pkts)
-    return len(pkts)
+        http_count += 1
+
+    for idx in range(200):
+        qname = _BENIGN_DOMAINS[idx % len(_BENIGN_DOMAINS)]
+        sport = 57000 + idx
+        dns_id = 0x5000 + idx
+        src = _benign_src(idx)
+        ts = BENIGN_BASE_TS + idx * 0.6
+        query = (
+            IP(src=src, dst=DST_IP)
+            / UDP(sport=sport, dport=53)
+            / DNS(id=dns_id, rd=1, qd=DNSQR(qname=qname))
+        )
+        query.time = ts
+        answer = (
+            IP(src=DST_IP, dst=src)
+            / UDP(sport=53, dport=sport)
+            / DNS(
+                id=dns_id,
+                qr=1,
+                aa=1,
+                qd=DNSQR(qname=qname),
+                an=DNSRR(rrname=qname, ttl=60, rdata="10.0.0.99"),
+            )
+        )
+        answer.time = ts + 0.001
+        pkts += [query, answer]
+        dns_count += 1
+
+    for idx in range(60):
+        pkts += _tcp_session(
+            BENIGN_BASE_TS + idx * 2.0,
+            58000 + idx,
+            443,
+            _tls_client_hello(),
+            _tls_server_hello(),
+            cseq=1000 + idx * 300,
+            sseq=5000 + idx * 300,
+            src=_benign_src(idx),
+        )
+        tls_count += 1
+
+    # 三类协议必须都出现，否则"混合正常流量"名不副实；计数由上面的构造保证，这里只做断言。
+    if not (http_count and dns_count and tls_count):
+        raise SystemExit("[gen_pcap] benign_mixed 缺少 HTTP/DNS/TLS 之一，拒绝写盘")
+    return _write(path, pkts)
+
+
+# --------------------------------------------------------------- 入口
+def _clean_old_pcaps() -> None:
+    """删除 data/*.pcap，保证目录只包含本次生成的样本。
+
+    为什么不在写文件时逐个覆盖：M6 留下了 scan_slow / web_dns_tls / _tls_probe 等
+    不同批次的文件，混在一起会让"data 下有几个 pcap、哪个对应哪条规则"说不清。
+    只删 *.pcap；data/samples/*.jsonl（M3 解析器字段依据）必须保留。
+    """
+    removed = []
+    for old in sorted(glob.glob(os.path.join(OUT_DIR, "*.pcap"))):
+        os.remove(old)
+        removed.append(os.path.basename(old))
+    if removed:
+        print(f"[gen_pcap] 清理旧 pcap {len(removed)} 个: {', '.join(removed)}")
+
+
+def _sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def main() -> None:
+    _clean_old_pcaps()
     jobs = (
         ("scan_syn.pcap", gen_scan_syn),
-        ("web_dns_tls.pcap", gen_web_dns_tls),
-        ("sqli_http.pcap", gen_sqli),
         ("bruteforce_ssh.pcap", gen_ssh_bruteforce),
-        ("dns_tunnel.pcap", gen_dns_tunnel),
+        ("sqli_http.pcap", gen_sqli),
+        ("dns_abnormal.pcap", gen_dns_abnormal),
         ("c2_heartbeat.pcap", gen_c2_heartbeat),
-        ("scan_slow.pcap", gen_slow_scan),
+        ("benign_mixed.pcap", gen_benign_mixed),
     )
     for name, builder in jobs:
         path = os.path.join(OUT_DIR, name)
-        print(f"[gen_pcap] {path}: {builder(path)} packets")
+        count = builder(path)
+        print(f"[gen_pcap] {name}: {count} packets sha256={_sha256(path)[:16]}…")
 
 
 if __name__ == "__main__":

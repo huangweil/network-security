@@ -2,8 +2,8 @@
 
 基于 Suricata 的流量威胁检测系统（B/S）：pcap 回放 → 引擎出 `eve.json` → 采集器归一入库 → FastAPI → Web 界面研判。
 
-当前进度：**M0–M6 已完成**（骨架 / 引擎 / 采集 / 解析 / 查询接口 / Web 界面 / 自研规则与场景样本），
-M7 的大规模流量、M8 ground truth、M9 评测与 M10–M12 仍在进行。
+当前进度：**M0–M7 已完成**（骨架 / 引擎 / 采集 / 解析 / 查询接口 / Web 界面 / 自研规则与场景样本 / 规模化流量样本），
+M8 ground truth、M9 评测与 M10–M12 仍在进行。
 未完成部分不做任何指标承诺，`validation/report.json` 尚不存在。
 
 ## 快速开始
@@ -46,26 +46,28 @@ pcap / 在线网卡
 - [x] 查询接口：`GET /api/alerts`、`/api/alerts/{id}`、`/api/stats`、`/api/rules`、`POST /api/rules/{sid}/toggle`
 - [x] 自研规则集（6 条）：SYN 快扫、外部慢速/高端口扫描、HTTP SQLi、SSH 爆破、DNS 超长标签、C2 心跳；
   每条规则在 `rules/README.md` 写清检测内容、设计依据、已知绕过与变异失效场景
-- [x] 场景样本（M6 范围）：`python data/gen_pcap.py` 生成 7 个固定时间戳、可重跑的 pcap（含 1 个正常负样本）
-- [ ] 规模化流量与 ground truth（M7–M9）：当前 pcap 只有 10–200 包，未达 1k–50k 口径，也无评测指标——未做
+- [x] 场景样本（M7）：`python data/gen_pcap.py` 生成 **6 个**固定时间戳、可重跑的 pcap
+  （5 攻击 + 1 正常基线），每个 1000–50000 包，两次运行 SHA256 一致
+- [ ] ground truth 与评测指标（M8–M9）：`validation/ground_truth/`、`report.json` 仍未落地，不写 Recall/FP 数字
 - [ ] 告警聚合/处置流转/事件串联/登录鉴权（M10–M12）——未做
 
-## 自研规则与场景样本（M6）
+## 自研规则与场景样本（M6 规则 / M7 样本）
 
-| sid | 场景 | 关键机制 | 验证样本 |
+| sid | 场景 | 关键机制 | 验证样本（包数 / 命中） |
 |---|---|---|---|
-| 1000001 | SYN 快扫（1–1024） | `threshold: both, by_src, 50/10s` | `scan_syn.pcap` |
-| 1000002 | 外部慢速/高端口扫描 | `threshold: both, by_src, 10/300s`，源限 `$EXTERNAL_NET` | `scan_slow.pcap` |
-| 1000003 | HTTP SQLi | `http.uri` + `pcre`（大小写、`+`/`%20`、`%27`、`/**/`） | `sqli_http.pcap` |
-| 1000004 | SSH 爆破 | `threshold: both, by_src, 5/300s`（25s 间隔场景） | `bruteforce_ssh.pcap` |
-| 1000005 | DNS 超长首标签 | `dns.query` + `pcre:"/^[a-z0-9]{40,}\./"` | `dns_tunnel.pcap` |
-| 1000006 | C2 心跳 | 固定端口 4444 + `dsize:1<>64` + `both, 4/300s` | `c2_heartbeat.pcap` |
+| 1000001 | SYN 快扫（1–1024） | `threshold: both, by_src, 50/10s` | `scan_syn.pcap`（1500 / 1 条） |
+| 1000002 | 外部慢速/高端口扫描 | `threshold: both, by_src, 10/300s`，源限 `$EXTERNAL_NET` | **本轮无样本**（技术原因见 `data/README.md`；M6 记录仅作历史证据） |
+| 1000003 | HTTP SQLi | `http.uri` + `pcre`（大小写、`+`/`%20`、`%27`、`/**/`） | `sqli_http.pcap`（1260 / 150 条） |
+| 1000004 | SSH 爆破 | `threshold: both, by_src, 5/300s`（25s 间隔场景） | `bruteforce_ssh.pcap`（1120 / 12 条） |
+| 1000005 | DNS 超长首标签 | `dns.query` + `pcre:"/^[a-z0-9]{40,}\./"` | `dns_abnormal.pcap`（1400 / 600 条） |
+| 1000006 | C2 心跳 | 固定端口 4444 + `dsize:1<>64` + `both, 4/300s` | `c2_heartbeat.pcap`（1200 / 18 条） |
+| — | 正常基线 | 不应命中任何规则 | `benign_mixed.pcap`（1660 / **0 条**） |
 
 ```bash
 # 规则语法：必须 6 rules successfully loaded，且无 Error/Warning
 docker compose run --rm suricata -T -c /etc/suricata/suricata.yaml
 
-# 生成 7 个样本（固定时间戳，重跑字节一致）
+# 生成 6 个样本（会先删 data/*.pcap；固定时间戳，重跑字节一致）
 python data/gen_pcap.py
 
 # 单文件回放后看命中（先停掉在线抓包，避免争用 eve.json）
@@ -74,8 +76,9 @@ docker compose run --rm --entrypoint sh suricata -c "rm -f /var/log/suricata/eve
 docker compose run --rm suricata -r /data/sqli_http.pcap -l /var/log/suricata -c /etc/suricata/suricata.yaml
 ```
 
-每条规则的实测 sid/时间戳、SQLi 变体矩阵、阈值边界与变异失效预判，见
-`rules/README.md`、`validation/predictions.md`、`docs/自验报告.md` 的 M6 小节。
+每条规则的实测 sid/条数、SQLi 变体矩阵、阈值边界与变异失效预判，见
+`rules/README.md`、`validation/predictions.md`；样本清单与已知缺口见 `data/README.md`；
+M7 的包数 / SHA256 双跑一致 / 逐文件回放记录见 `docs/自验报告.md` 的 M7 小节。
 
 ## Web 界面说明（M5）
 
@@ -125,12 +128,17 @@ docker compose run --rm suricata -r /data/sqli_http.pcap -l /var/log/suricata -c
 3. **处置状态只读**：`status` 恒为 `new`，M10 才提供状态流转接口。
 4. **前后端同容器**：少一个端口与一次 CORS 配置，代价是改后端镜像会连前端一起重启；
    静态资源是只读挂载，改前端刷新即可。
-5. **无评测指标**：M7–M9 未完成，README 不写 Recall/FP 数字。
-6. **样本规模不足**：M6 的 pcap 只有 10–200 包，未达 M7 的 1k–50k 口径；也没有 `validation/ground_truth/*.json`。
+5. **无 ground truth / 无评测指标**：M7 已把 6 个样本做到 1k–50k 包，但 `validation/ground_truth/*.json`
+   与 `report.json` 仍是 M8/M9 的工作；README 不写任何 Recall/FP 数字。
+6. **1000002 本轮无样本**：样本约束（目的 IP 固定、源只用内网段）与该规则"源必须在外网"冲突，
+   拿内网源打它只能得到结构性漏报，故不伪造命中，补样本放 M10。
 7. **阈值触发点不可精确复现**：`threshold` 在 pcap 多线程回放下的首次告警包序号会浮动
-   （同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发）；稳定的是"不足阈值 0 条、达标 1 条"。
+   （同一 `scan_syn.pcap` 曾分别在第 28/47/50/81 个 SYN 触发，M7 复核仍如此）；稳定的是"不足阈值 0 条、达标窗口内 1 条"。
    文档只承诺条数与命中的 sid，不承诺逐字节一致的时间戳。
-8. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
+8. **同源高密度流量可能"计数打亮"**：M7 实测单源 180 条 HTTP 会话会让 1000001 偶发误报
+   （按包时间算远低于阈值），属 `threshold` 离线回放的计数压缩问题。样本侧已用"多源分散"规避，
+   规则侧未改；真实线上高密度同源流量仍需按此风险看待。
+9. **SSH 样本不含真实认证**：`bruteforce_ssh.pcap` 只有三次握手 + banner 交换，规则也只看 SYN；
    不能代表完整 SSH 爆破行为（解析器也未启用 ssh app-layer）。
 
 ## 目录
